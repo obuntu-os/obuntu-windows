@@ -1494,7 +1494,13 @@ fn execute_palette_action(action: &PaletteAction) {
                 launch_chosen_browser();
             }
             "files" => {
-                let _ = Command::new(sibling_exe("obuntu-win-files.exe")).spawn();
+                let flea_gui = sibling_exe("flea-gui.exe");
+                let exe = if flea_gui.is_file() {
+                    flea_gui
+                } else {
+                    sibling_exe("obuntu-win-files.exe")
+                };
+                let _ = Command::new(exe).spawn();
             }
             "notes" => {
                 let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
@@ -2093,7 +2099,13 @@ fn launch_dock_pin(pin: &DockPin) {
     if cmd.contains("browser") || pin.glyph == "browser" {
         launch_chosen_browser();
     } else if cmd.contains("files") || pin.glyph == "files" {
-        let _ = Command::new(sibling_exe("obuntu-win-files.exe")).spawn();
+        let flea_gui = sibling_exe("flea-gui.exe");
+        let exe = if flea_gui.is_file() {
+            flea_gui
+        } else {
+            sibling_exe("obuntu-win-files.exe")
+        };
+        let _ = Command::new(exe).spawn();
     } else if cmd.contains("terminal") || pin.glyph == "terminal" {
         if Command::new("wt.exe").spawn().is_err() {
             let _ = Command::new("powershell.exe").arg("-NoLogo").spawn();

@@ -176,6 +176,8 @@ def sync_from_root(obuntu_root: pathlib.Path, repo_label: str, ref_label: str, c
     source_meta = {
         "upstream_repo": repo_label,
         "upstream_ref": ref_label,
+        "flea_windows_repo": "obuntu-os/flea",
+        "flea_windows_ref": "feat/windows-layer",
         "themes_count": catalog["count"],
         "cli_privacy_optouts_count": len(optouts),
         "flea_plugins": flea_ids,

@@ -8,6 +8,7 @@
     "TrustedInstaller",
     "CryptSvc",
     "BITS",
+    "DoSvc",
     "WinDefend",
     "WdNisSvc",
     "Sense",
@@ -16,11 +17,17 @@
     "mpssvc",
     "BFE",
     "BDESVC",
+    "Appinfo",
+    "WbioSrvc",
+    "NgcSvc",
+    "NgcCtnrSvc",
     "Dhcp",
     "Dnscache",
     "NlaSvc",
     "Netman",
     "WlanSvc",
+    "nsi",
+    "WinHttpAutoProxySvc",
     "Audiosrv",
     "AudioEndpointBuilder",
     "EventLog",
@@ -34,7 +41,11 @@
     "Schedule",
     "Power",
     "PlugPlay",
-    "UserManager"
+    "UserManager",
+    "CoreMessagingRegistrar",
+    "BrokerInfrastructure",
+    "SystemEventsBroker",
+    "StateRepository"
   ],
   "ram_waste_processes_kill_in_shell_replace": [
     "explorer",
@@ -53,7 +64,52 @@
     "GameBarFTServer",
     "Cortana",
     "CrossDeviceService",
-    "Copilot"
+    "Copilot",
+    "HPAudioAnalytics",
+    "XtuService"
+  ],
+  "per_user_services_disable": [
+    "CDPUserSvc",
+    "OneSyncSvc",
+    "BcastDVRUserService",
+    "CaptureService",
+    "cbdhsvc",
+    "PimIndexMaintenanceSvc",
+    "UnistoreSvc",
+    "UserDataSvc",
+    "MessagingService",
+    "DevicePickerUserSvc",
+    "DevicesFlowUserSvc"
+  ],
+  "oem_bloat_services_disable": [
+    "HPAudioAnalytics",
+    "HPAppHelperCap",
+    "HPSystemInfoCap",
+    "HPDiagsCap",
+    "HPNetworkCap",
+    "HPSysInfoCap",
+    "HpTouchpointAnalyticsService",
+    "HPPrintScanDoctorService",
+    "Xtu3Service",
+    "XtuService",
+    "jhi_service",
+    "LMS",
+    "DellClientManagementService",
+    "SupportAssistAgent",
+    "LenovoVantageService",
+    "ImControllerService",
+    "AsusUpdateCheck",
+    "ArmouryCrateService"
+  ],
+  "safe_capabilities_remove": [
+    "App.StepsRecorder~~~~0.0.1.0",
+    "App.Support.QuickAssist~~~~0.0.1.0",
+    "Browser.InternetExplorer~~~~0.0.11.0",
+    "MathRecognizer~~~~0.0.1.0",
+    "Media.WindowsMediaPlayer~~~~0.0.12.0",
+    "Microsoft.Windows.WordPad~~~~0.0.1.0",
+    "Print.Fax.Scan~~~~0.0.1.0",
+    "OneCoreUAP.OneSync~~~~0.0.1.0"
   ],
   "services": [
     {
@@ -240,6 +296,206 @@
       "category": "performance",
       "optional": false,
       "reason": "Eliminates 150-350 MB SearchIndexer/SearchHost RAM waste; obuntu-win-files + ripgrep provide instant search"
+    },
+    {
+      "name": "SEMgrSvc",
+      "display": "Payments and NFC/SE Manager",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Unused contactless payment host on workstations"
+    },
+    {
+      "name": "AssignedAccessManagerSvc",
+      "display": "AssignedAccessManager Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Kiosk assigned-access mode unused on workstations"
+    },
+    {
+      "name": "WMPNetworkSvc",
+      "display": "Windows Media Player Network Sharing Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy DLNA/WMP media sharing daemon"
+    },
+    {
+      "name": "SmsRouter",
+      "display": "Microsoft Windows SMS Router Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Cellular SMS routing unused on laptops/desktops"
+    },
+    {
+      "name": "TrkWks",
+      "display": "Distributed Link Tracking Client",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Eliminates resident svchost link-tracking daemon"
+    },
+    {
+      "name": "WpcMonSvc",
+      "display": "Parental Controls",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Consumer family/parental monitor daemon"
+    },
+    {
+      "name": "SCardSvr",
+      "display": "Smart Card",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only when a smart card reader is attached"
+    },
+    {
+      "name": "ScDeviceEnum",
+      "display": "Smart Card Device Enumeration Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only when a smart card reader is attached"
+    },
+    {
+      "name": "SCPolicySvc",
+      "display": "Smart Card Removal Policy",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only when smart cards are used"
+    },
+    {
+      "name": "SensorDataService",
+      "display": "Sensor Data Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Avoid idle sensor polling svchost RAM"
+    },
+    {
+      "name": "SensrSvc",
+      "display": "Sensor Monitoring Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Avoid idle ambient-sensor polling svchost RAM"
+    },
+    {
+      "name": "PushToInstall",
+      "display": "Windows PushToInstall Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Remote Microsoft Store push install listener"
+    },
+    {
+      "name": "TroubleshootingSvc",
+      "display": "Recommended Troubleshooting Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Background telemetry-driven auto-troubleshooter"
+    },
+    {
+      "name": "DialogBlockingService",
+      "display": "DialogBlockingService",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Embedded kiosk dialog blocker unused on workstations"
+    },
+    {
+      "name": "NetTcpPortSharing",
+      "display": "Net.Tcp Port Sharing Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy WCF port sharing service"
+    },
+    {
+      "name": "shpamsvc",
+      "display": "Shared PC Account Manager",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Shared kiosk/classroom profile daemon"
+    },
+    {
+      "name": "tzautoupdate",
+      "display": "Auto Time Zone Updater",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "privacy",
+      "reason": "Avoids continuous background location/timezone polling"
+    },
+    {
+      "name": "UevAgentService",
+      "display": "User Experience Virtualization Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Enterprise roaming VDI profile agent"
+    },
+    {
+      "name": "Workfolderssvc",
+      "display": "Work Folders",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy SMB Work Folders sync daemon"
+    },
+    {
+      "name": "wercplsupport",
+      "display": "Problem Reports Control Panel Support",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Error reporting control panel helper"
+    },
+    {
+      "name": "fhsvc",
+      "display": "File History Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only if File History backup is enabled"
+    },
+    {
+      "name": "icssvc",
+      "display": "Windows Mobile Hotspot Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand when sharing hotspot"
+    },
+    {
+      "name": "autotimesvc",
+      "display": "Cellular Time",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Cellular network time sync unused on Wi-Fi/Ethernet workstations"
+    },
+    {
+      "name": "DisplayEnhancementService",
+      "display": "Display Enhancement Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Adaptive brightness background polling"
+    },
+    {
+      "name": "InventorySvc",
+      "display": "Inventory and Compatibility Appraisal Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Telemetry hardware/app inventory collector"
     }
   ],
   "scheduled_tasks_disable": [

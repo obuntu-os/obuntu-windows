@@ -45,9 +45,21 @@ fn embedded_manifests_enforce_all_safety_guards() {
     }
 
     let svcs = ServicesManifest::embedded().expect("services");
-    for critical in ["wuauserv", "UsoSvc", "WinDefend", "mpssvc", "BDESVC"] {
+    for critical in [
+        "wuauserv",
+        "UsoSvc",
+        "DoSvc",
+        "WinDefend",
+        "SecurityHealthService",
+        "mpssvc",
+        "BFE",
+        "BDESVC",
+        "Appinfo",
+        "WbioSrvc",
+    ] {
         assert!(svcs.is_protected(critical), "{critical} must be protected");
     }
+    assert!(svcs.is_protected("WbioSrvc_1a2b3c"), "per-user suffix of protected service must still be protected");
     assert!(svcs
         .ram_waste_processes_kill_in_shell_replace
         .iter()
@@ -55,8 +67,17 @@ fn embedded_manifests_enforce_all_safety_guards() {
     let tuned = svcs.tunable_services(Profile::Workstation, false, true);
     assert!(tuned.iter().any(|s| s.name == "DiagTrack"));
     assert!(tuned.iter().any(|s| s.name == "WSearch"));
+    assert!(tuned.len() >= 40, "expected >=40 deep non-security services, got {}", tuned.len());
     for s in &tuned {
         assert!(!svcs.is_protected(&s.name));
+    }
+    assert!(svcs.safe_per_user_services().len() >= 10);
+    assert!(svcs.safe_oem_services().len() >= 10);
+    for s in svcs.safe_per_user_services() {
+        assert!(!svcs.is_protected(s));
+    }
+    for s in svcs.safe_oem_services() {
+        assert!(!svcs.is_protected(s));
     }
 
     let priv_m = PrivacyManifest::embedded().expect("privacy");
@@ -145,6 +166,9 @@ fn ipc_and_footprint_and_launcher_work() {
         free_ram_mb: 12184,
         process_count: 185,
         running_services: 95,
+        svchost_count: 88,
+        svchost_ram_mb: 720,
+        mem_compression_mb: 850,
         explorer_running: true,
         explorer_ram_mb: 180,
         waste_ram_mb: 950,
@@ -156,6 +180,9 @@ fn ipc_and_footprint_and_launcher_work() {
         free_ram_mb: 13984,
         process_count: 112,
         running_services: 72,
+        svchost_count: 24,
+        svchost_ram_mb: 210,
+        mem_compression_mb: 0,
         explorer_running: false,
         explorer_ram_mb: 0,
         waste_ram_mb: 0,
@@ -166,6 +193,8 @@ fn ipc_and_footprint_and_launcher_work() {
     let delta = after.diff_since(&before);
     assert_eq!(delta.ram_freed_mb, 1800);
     assert_eq!(delta.processes_reduced, 73);
+    assert_eq!(delta.svchost_reduced, 64);
+    assert_eq!(delta.mem_compression_freed_mb, 850);
     assert_eq!(delta.explorer_ram_freed_mb, 180);
     assert_eq!(delta.disk_freed_gb, 4.5);
 

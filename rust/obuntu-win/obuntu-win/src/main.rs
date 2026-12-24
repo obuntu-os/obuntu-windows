@@ -22,8 +22,9 @@ fn print_help() {
 USAGE:
   obuntu-win audit [--json]
   obuntu-win debloat [--profile minimal|workstation|enterprise] [--keep-xbox] [--keep-onedrive] [--dry-run]
+  obuntu-win slim [--compact-os] [--winsxs] [--no-hiberfil] [--no-capabilities] [--dry-run] [--json]
   obuntu-win harden [--dry-run]
-  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
+  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
   obuntu-win apt update|search [q]|list|install <pkg|file.deb>|remove <pkg>
   obuntu-win linux status|install-shims|remove-shims|purge-wsl|cmd <name> [--dry-run] [--json]
@@ -136,8 +137,13 @@ fn main() {
                         fp.used_ram_mb, fp.total_ram_mb, fp.free_ram_mb
                     );
                     println!(
-                        "  Processes:      {} (explorer.exe: {} MB, desktop waste: {} MB)",
-                        fp.process_count, fp.explorer_ram_mb, fp.waste_ram_mb
+                        "  Processes:      {} (svchost: {} / {} MB, MemComp: {} MB, explorer.exe: {} MB, desktop waste: {} MB)",
+                        fp.process_count,
+                        fp.svchost_count,
+                        fp.svchost_ram_mb,
+                        fp.mem_compression_mb,
+                        fp.explorer_ram_mb,
+                        fp.waste_ram_mb
                     );
                     println!("  C: Free Disk:   {:.2} GB", fp.c_free_gb);
                     println!("  Active Shell:   {}", fp.active_shell);
@@ -180,6 +186,69 @@ fn main() {
                     appx.removable_for_profile(profile, keep_xbox).len(),
                     svcs.tunable_services(profile, keep_xbox, true).len(),
                     svcs.scheduled_tasks_disable.len()
+                );
+            }
+        }
+        "slim" => {
+            let compact_os = has_flag(&args, "--compact-os");
+            let winsxs = has_flag(&args, "--winsxs");
+            let no_hiberfil = has_flag(&args, "--no-hiberfil");
+            let no_caps = has_flag(&args, "--no-capabilities");
+            #[cfg(windows)]
+            {
+                let opts = win_ops::SlimOptions {
+                    remove_capabilities: !no_caps,
+                    winsxs_cleanup: winsxs,
+                    compact_os,
+                    disable_hiberfil: no_hiberfil,
+                    ..win_ops::SlimOptions::default()
+                };
+                match win_ops::run_extreme_slim(opts, dry_run) {
+                    Ok(r) => {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+                        } else {
+                            println!("\n=== Obuntu Extreme Security-Safe Slimming Complete ===");
+                            println!(
+                                "  RAM Used:       {} MB -> {} MB (freed {} MB)",
+                                r.before.used_ram_mb, r.after.used_ram_mb, r.delta.ram_freed_mb
+                            );
+                            println!(
+                                "  MemCompression: {} MB -> {} MB (freed {} MB)",
+                                r.before.mem_compression_mb,
+                                r.after.mem_compression_mb,
+                                r.delta.mem_compression_freed_mb
+                            );
+                            println!(
+                                "  Processes:      {} -> {} (svchost: {} -> {}, split={} KB on reboot)",
+                                r.before.process_count,
+                                r.after.process_count,
+                                r.before.svchost_count,
+                                r.after.svchost_count,
+                                r.svchost_split_kb_set
+                            );
+                            println!(
+                                "  C: Free Disk:   {:.2} GB -> {:.2} GB (delta {:+.2} GB)",
+                                r.before.c_free_gb, r.after.c_free_gb, r.delta.disk_freed_gb
+                            );
+                            println!("  Rollback:       obuntu-win snapshot restore latest");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("slim error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let svcs = ServicesManifest::embedded().unwrap();
+                println!(
+                    "[linux-dry-run] slim: {} deep services, {} per-user, {} OEM, {} caps (compact_os={compact_os}, winsxs={winsxs}, no_hiberfil={no_hiberfil}, no_caps={no_caps})",
+                    svcs.tunable_services(profile, keep_xbox, true).len(),
+                    svcs.safe_per_user_services().len(),
+                    svcs.safe_oem_services().len(),
+                    svcs.safe_capabilities_remove.len()
                 );
             }
         }
@@ -594,9 +663,22 @@ fn main() {
                 };
                 let with_linux = has_flag(&args, "--with-linux");
                 let do_purge_wsl = has_flag(&args, "--purge-wsl");
+                let do_compact_os = has_flag(&args, "--compact-os");
+                let do_winsxs = has_flag(&args, "--winsxs");
+                let do_no_hiberfil = has_flag(&args, "--no-hiberfil");
                 let _ = win_ops::run_debloat(profile, keep_xbox, _keep_onedrive, dry_run);
                 let _ = win_ops::run_purge_replaced(true, dry_run);
                 let _ = win_ai::purge_windows_builtin_ai(dry_run);
+                let _ = win_ops::run_extreme_slim(
+                    win_ops::SlimOptions {
+                        create_snapshot: false,
+                        winsxs_cleanup: do_winsxs,
+                        compact_os: do_compact_os,
+                        disable_hiberfil: do_no_hiberfil,
+                        ..win_ops::SlimOptions::default()
+                    },
+                    dry_run,
+                );
                 let _ = win_ops::select_browser(&browser_choice, browser_choice != "auto", browser_choice != "keep-edge", dry_run);
                 if with_linux {
                     let _ = win_linux::enable_obuntu_native(do_purge_wsl, dry_run);

@@ -32,7 +32,7 @@ jobs:
           Copy-Item target\release\obuntu-win*.exe ..\..\dist\windows\ -Force
           Get-ChildItem ..\..\dist\windows\*.exe | Format-Table Name, Length
 
-      - name: Run full disposable-VM proof (audit before -> 13/13 vm-verify -> linux enable -> live Explorer-free apply -> rollback)
+      - name: Run full disposable-VM proof (audit before -> 14/14 vm-verify -> slim -> linux enable -> live Explorer-free apply -> rollback)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -42,9 +42,10 @@ jobs:
           }
           Write-Host "=== 1. Baseline VM Audit ==="
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "audit")
-          Write-Host "=== 2. Automated vm-verify (MUST pass 13/13) ==="
+          Write-Host "=== 2. Automated vm-verify (MUST pass 14/14) ==="
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "vm-verify")
-          Write-Host "=== 2b. Browser Selector, Replacements, AI/MCP, Plugins, Zero-VM Obuntu Native Layer & Doctor ==="
+          Write-Host "=== 2b. Extreme Security-Safe Slimmer Dry-Run, Browser, AI/MCP, Zero-VM Obuntu Native Layer & Doctor ==="
+          Invoke-Checked @(".\dist\windows\obuntu-win.exe", "slim", "--compact-os", "--winsxs", "--dry-run")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "browser", "list")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "replacements")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "ai", "status")

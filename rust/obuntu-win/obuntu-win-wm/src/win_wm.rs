@@ -505,7 +505,12 @@ fn launch_terminal() {
 }
 
 fn launch_files() {
-    let exe = sibling_exe("obuntu-win-files.exe");
+    let flea_gui = sibling_exe("flea-gui.exe");
+    let exe = if flea_gui.is_file() {
+        flea_gui
+    } else {
+        sibling_exe("obuntu-win-files.exe")
+    };
     if exe.is_file() {
         let _ = Command::new(exe).spawn();
     } else {

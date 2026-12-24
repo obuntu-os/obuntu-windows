@@ -9,12 +9,13 @@ Canonical themes, CLI/SDK privacy opt-outs, Hyprland configs, Quickshell UI toke
 - **Exact Obuntu Linux UI/UX & Customization Config Parity (`~/.config/...`)**:
   - **24px Flush Obsidian Top Bar** (`TopBar.qml` parity) + **36px Monochrome Vector Command Dock** (`Dock.qml` parity) hot-reloading `~/.config/obuntu/{bar,dock,dock-settings,appearance}.json` & `current/shell.json`
   - **Hyprland-Parity Win32/DWM Tiling WM** parsing real `~/.config/hypr/hyprland.conf`, `user.conf`, `windowrules.conf`, and `bindings.conf` (`Alt+Shift+R` live reload)
-  - **Flea 0.6.0 File Manager & Plugin Protocol v1** (`obuntu-win-files.exe` / `flea`) reading flat `~/.config/flea/colors.toml`, `config.toml`, `tags.json`, and `~/.config/flea/plugins/<id>/manifest.json` (`rail-section` & `menu-action` JSON-lines stdio, List/Grid/Miller Columns/Dual-Pane, Tabs, Breadcrumbs, Shelf, inline GDI+ Quick Look)
+  - **Flea 0.6.0 Native Windows Layer ([`obuntu-os/flea` `feat/windows-layer`](https://github.com/obuntu-os/flea/tree/feat/windows-layer))**: Builds official `flea.exe` + `flea-gui.exe` directly from the Flea fork (`crates/flea-windows/` + `packaging/windows/`, embedding canonical `keys.toml` and `i18n/en/flea.json`), automatically preferred by the Dock, WM (`Alt+E`), `flea` shim, and directory handler (with built-in `obuntu-win-files.exe` fallback). Reads flat `~/.config/flea/colors.toml`, `config.toml`, `tags.json`, and `~/.config/flea/plugins/<id>/manifest.json` (Plugin Protocol v1 `rail-section` & `menu-action`).
   - **Portable Plugins**: Auto-discovers `~/.config/quickshell/obuntu/plugins/` (both `plugin.json` and `shell.qml` fallback)
-- **Explorer-Free RAM & Disk Stripping (Zero Security Compromises)**:
+- **Extreme Security-Safe RAM, Process & Disk Slimming (`obuntu-win slim`)**:
+  - Consolidates `svchost.exe` process sprawl (`SvcHostSplitThresholdInKB` -> collapses ~90 `svchost` down to ~20), disables `MMAgent` (`Memory Compression` / pre-launch waste), strips 48+ non-security Windows services + 11 per-user `*UserSvc` templates + 18 OEM telemetry daemons, disables DWM transparency/animations + NTFS LastAccess writes, sweeps unused Optional Capabilities, and optionally runs `DISM /StartComponentCleanup`, official Microsoft `CompactOS` (`compact /CompactOS:always`), and `powercfg /h off` (`--no-hiberfil`)
   - Self-healing Task Scheduler watchdog (`ObuntuWinShellWatchdog`), close-protected Top Bar & Dock, instant rollback (`obuntu-win shell restore` / `snapshot restore latest`)
   - Browser selector (`zen`, `brave`, `firefox`, `librewolf`, `vivaldi`, `chromium`, `chrome`) + safe Microsoft Edge & IE11 removal once an alternative browser is verified
-  - Windows Update (`wuauserv`/`UsoSvc`/`TrustedInstaller`), Windows Defender (`WinDefend`/`SecHealthUI`), Firewall (`mpssvc`), UAC (`EnableLUA=1`), BitLocker (`BDESVC`), and Secure Boot remain **100% intact**
+  - Windows Update (`wuauserv`/`UsoSvc`/`DoSvc`/`TrustedInstaller`), Windows Defender (`WinDefend`/`SecHealthUI`), Firewall (`mpssvc`/`BFE`), UAC (`EnableLUA=1`/`Appinfo`), Windows Hello (`WbioSrvc`), BitLocker (`BDESVC`), and Secure Boot remain **100% intact**
 - **AI Control, 19-Tool Local MCP & Complete Windows AI Removal**:
   - Strips Windows built-in AI (22 HKCU/HKLM policies + Copilot, Recall, Click to Do, Paint/Notepad AI, AIFabric)
   - Opt-in local stdio JSON-RPC 2.0 MCP server (`obuntu-win mcp --computer`), PII redactor, mouse-yank override, and `obuntu-win ai diagnose`
@@ -32,7 +33,8 @@ Canonical themes, CLI/SDK privacy opt-outs, Hyprland configs, Quickshell UI toke
 # Or directly with the native Rust CLI:
 .\dist\windows\obuntu-win.exe doctor
 .\dist\windows\obuntu-win.exe apply --profile workstation --shell replace --theme obuntu-obsidian --browser auto
-.\dist\windows\obuntu-win.exe linux enable          # Optional: enable zero-VM native Obuntu shell & commands
+.\dist\windows\obuntu-win.exe slim --compact-os --winsxs   # Extreme security-safe RAM, svchost, OEM & disk slimming
+.\dist\windows\obuntu-win.exe linux enable                 # Optional: enable zero-VM native Obuntu shell & commands
 ```
 
 ## Syncing Customizations from `obuntu-os/obuntu`

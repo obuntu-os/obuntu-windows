@@ -772,7 +772,26 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "flea" => {
-            let _ = Command::new(bin_dir.join("obuntu-win-files.exe")).args(args).spawn();
+            let flea_cli = bin_dir.join("flea.exe");
+            let flea_gui = bin_dir.join("flea-gui.exe");
+            let exe = if args.is_empty() && flea_gui.is_file() {
+                flea_gui
+            } else if flea_cli.is_file() {
+                flea_cli
+            } else {
+                bin_dir.join("obuntu-win-files.exe")
+            };
+            if args.is_empty() {
+                let _ = Command::new(exe).spawn();
+            } else {
+                let status = Command::new(exe)
+                    .args(args)
+                    .status()
+                    .map_err(|e| format!("flea: {e}"))?;
+                if !status.success() {
+                    return Err(format!("flea exited with {}", status.code().unwrap_or(1)));
+                }
+            }
             Ok(())
         }
         "obuntu-notes" => {

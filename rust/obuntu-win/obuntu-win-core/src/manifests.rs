@@ -99,6 +99,12 @@ pub struct ServicesManifest {
     pub protected_never_touch: Vec<String>,
     #[serde(default)]
     pub ram_waste_processes_kill_in_shell_replace: Vec<String>,
+    #[serde(default)]
+    pub per_user_services_disable: Vec<String>,
+    #[serde(default)]
+    pub oem_bloat_services_disable: Vec<String>,
+    #[serde(default)]
+    pub safe_capabilities_remove: Vec<String>,
     pub services: Vec<ServiceRule>,
     pub scheduled_tasks_disable: Vec<String>,
 }
@@ -110,9 +116,29 @@ impl ServicesManifest {
 
     pub fn is_protected(&self, service_name: &str) -> bool {
         let low = service_name.to_ascii_lowercase();
+        let base = low.split('_').next().unwrap_or(&low);
         self.protected_never_touch
             .iter()
-            .any(|s| s.to_ascii_lowercase() == low)
+            .any(|s| {
+                let g = s.to_ascii_lowercase();
+                g == low || g == base
+            })
+    }
+
+    pub fn safe_per_user_services(&self) -> Vec<&str> {
+        self.per_user_services_disable
+            .iter()
+            .filter(|s| !self.is_protected(s))
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn safe_oem_services(&self) -> Vec<&str> {
+        self.oem_bloat_services_disable
+            .iter()
+            .filter(|s| !self.is_protected(s))
+            .map(String::as_str)
+            .collect()
     }
 
     pub fn tunable_services(

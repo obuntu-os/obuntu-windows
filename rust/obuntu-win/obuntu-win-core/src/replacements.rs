@@ -31,7 +31,7 @@ pub const REPLACED_COMPONENTS: &[ReplacedComponent] = &[
     ReplacedComponent {
         id: "explorer-files",
         windows_component: "Windows File Explorer & Thumbnail Cache",
-        obuntu_replacement: "obuntu-win-files.exe (Native Rust Flea port)",
+        obuntu_replacement: "flea-gui.exe / flea.exe (obuntu-os/flea Windows platform layer, fallback obuntu-win-files.exe)",
         kill_processes: &[],
         remove_appx: &[],
         remove_capabilities: &[],
