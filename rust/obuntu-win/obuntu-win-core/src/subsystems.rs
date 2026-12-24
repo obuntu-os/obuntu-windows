@@ -510,3 +510,135 @@ impl SecurityCenterSummary {
         })
     }
 }
+
+// ============================================================================
+// 5. Phase 3 UI-Agnostic System Status Contracts (for Real Quickshell .qml)
+//    & Deep Bloat Audit Report
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioStatus {
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PowerStatus {
+    pub battery_pct: Option<u8>,
+    pub on_ac: bool,
+    pub charging: bool,
+    pub remaining_mins: Option<u32>,
+    pub active_scheme: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkStatus {
+    pub connected: bool,
+    pub wifi_ssid: Option<String>,
+    pub wifi_signal_pct: Option<u8>,
+    pub ethernet_up: bool,
+    pub tailscale_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CombinedSysStatus {
+    pub audio: AudioStatus,
+    pub power: PowerStatus,
+    pub network: NetworkStatus,
+}
+
+/// Parses `netsh wlan show interfaces` output into `(connected, ssid, signal_pct)`.
+pub fn parse_netsh_wlan_interfaces(stdout: &str) -> (bool, Option<String>, Option<u8>) {
+    let mut connected = false;
+    let mut ssid: Option<String> = None;
+    let mut signal: Option<u8> = None;
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "state" && val.eq_ignore_ascii_case("connected") {
+            connected = true;
+        } else if key == "ssid" && !val.is_empty() {
+            ssid = Some(val.to_string());
+        } else if key == "signal" {
+            if let Ok(pct) = val.trim_end_matches('%').trim().parse::<u8>() {
+                signal = Some(pct.min(100));
+            }
+        }
+    }
+    if !connected {
+        return (false, None, None);
+    }
+    (true, ssid, signal)
+}
+
+/// Parses `powercfg /getactivescheme` output into a clean human label (`balanced`, `performance`, `saver`, or name).
+pub fn parse_powercfg_active_scheme(stdout: &str) -> String {
+    let low = stdout.to_ascii_lowercase();
+    if low.contains("a1841308-3541-4fab-bc81-f71556f20b4a") || low.contains("power saver") {
+        return "saver".into();
+    }
+    if low.contains("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+        || low.contains("high performance")
+        || low.contains("ultimate performance")
+    {
+        return "performance".into();
+    }
+    if low.contains("381b4222-f694-41f0-9685-ff5bb260df2e") || low.contains("balanced") {
+        return "balanced".into();
+    }
+    if let Some(start) = stdout.find('(') {
+        if let Some(end) = stdout[start + 1..].find(')') {
+            let name = stdout[start + 1..start + 1 + end].trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    "balanced".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatAuditReport {
+    pub os_name: String,
+    pub used_ram_mb: u64,
+    pub total_ram_mb: u64,
+    pub process_count: usize,
+    pub svchost_count: usize,
+    pub svchost_ram_mb: u64,
+    pub svchost_split_kb: Option<u32>,
+    pub svchost_reboot_pending: bool,
+    pub mem_compression_mb: u64,
+    pub explorer_ram_mb: u64,
+    pub waste_ram_mb: u64,
+    pub active_slimmable_services: Vec<String>,
+    pub active_telemetry_autologgers: Vec<String>,
+    pub windows_edb_mb: u64,
+    pub reclaimable_cache_mb: u64,
+    pub hiberfil_mb: u64,
+    pub pagefile_mb: u64,
+    pub superseded_oem_drivers: usize,
+    pub estimated_reclaimable_ram_mb: u64,
+    pub estimated_reclaimable_disk_mb: u64,
+}
+
+impl BloatAuditReport {
+    pub fn compute_estimates(&mut self) {
+        let svchost_est = if self.svchost_count > 30 {
+            ((self.svchost_count - 24) as u64) * 5
+        } else {
+            0
+        };
+        let al_est = (self.active_telemetry_autologgers.len() as u64) * 5;
+        let svc_est = (self.active_slimmable_services.len() as u64) * 8;
+        self.estimated_reclaimable_ram_mb =
+            self.waste_ram_mb + self.mem_compression_mb + svchost_est + al_est + svc_est;
+        let drv_est_mb = (self.superseded_oem_drivers as u64) * 180;
+        self.estimated_reclaimable_disk_mb =
+            self.windows_edb_mb + self.reclaimable_cache_mb + drv_est_mb;
+    }
+}

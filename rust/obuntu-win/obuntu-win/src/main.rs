@@ -8,6 +8,8 @@ mod win_index;
 mod win_linux;
 #[cfg(windows)]
 mod win_ops;
+#[cfg(windows)]
+mod win_sys;
 
 #[cfg(not(windows))]
 use obuntu_win_core::manifests::{
@@ -33,6 +35,8 @@ USAGE:
   obuntu-win notify <title> [body] [--urgency normal|warn|critical]
   obuntu-win clip list|redact <idx>|wipe [--json]
   obuntu-win security-status [--write-state] [--json]
+  obuntu-win sys status|audio|power|network [args...] [--json]
+  obuntu-win bloat-audit [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -482,6 +486,7 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
+                let _ = idx;
                 println!("[linux] clip {sub} (RAM-only clipboard ring CLI for Quickshell .qml) runs on Windows");
             }
         }
@@ -512,6 +517,37 @@ fn main() {
             {
                 let _ = write_state;
                 println!("[linux] security-status queries live Windows Defender/Firewall/UAC/Update status on Windows");
+            }
+        }
+        "sys" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_sys::sys_cli(&args, as_json) {
+                    eprintln!("sys error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] sys (native Core Audio WASAPI / Power / Network JSON backend for Quickshell .qml) runs on Windows");
+            }
+        }
+        "bloat-audit" => {
+            #[cfg(windows)]
+            {
+                win_sys::run_bloat_audit_cli(as_json);
+            }
+            #[cfg(not(windows))]
+            {
+                let svcs = ServicesManifest::embedded().unwrap();
+                let priv_m = PrivacyManifest::embedded().unwrap();
+                println!(
+                    "[linux] bloat-audit scans {} slimmable services, {} OEM services, {} telemetry AutoLoggers, {} privacy policies & superseded OEM DriverStore on Windows",
+                    svcs.tunable_services(profile, keep_xbox, true).len(),
+                    svcs.safe_oem_services().len(),
+                    svcs.safe_autologgers().len(),
+                    priv_m.registry_policies.len()
+                );
             }
         }
         "harden" => {

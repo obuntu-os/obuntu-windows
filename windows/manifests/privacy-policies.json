@@ -20,6 +20,118 @@
     },
     {
       "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
+      "name": "DisableOneSettingsDownloads",
+      "type": "DWord",
+      "value": 1,
+      "description": "Stop telemetry OneSettings config downloads (Windows Update stays intact)"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting",
+      "name": "Disabled",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Windows Error Reporting crash telemetry & dump uploads"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat",
+      "name": "AITEnable",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Application Impact Telemetry"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat",
+      "name": "DisableInventory",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable background application inventory telemetry collector"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat",
+      "name": "DisableUAR",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Steps Recorder telemetry"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search",
+      "name": "AllowCloudSearch",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Windows Search cloud queries"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search",
+      "name": "AllowCortana",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Cortana search integration"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search",
+      "name": "ConnectedSearchUseWeb",
+      "type": "DWord",
+      "value": 0,
+      "description": "Prevent Search from sending web queries"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent",
+      "name": "DisableWindowsSpotlightFeatures",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Windows Spotlight ad/background download engine"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent",
+      "name": "DisableThirdPartySuggestions",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable third-party suggested app downloads"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKCU:\\Software\\Microsoft\\InputPersonalization",
+      "name": "RestrictImplicitInkCollection",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable implicit ink telemetry collection"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKCU:\\Software\\Microsoft\\InputPersonalization",
+      "name": "RestrictImplicitTextCollection",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable implicit typing telemetry collection"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKCU:\\Software\\Microsoft\\InputPersonalization\\TrainedDataStore",
+      "name": "HarvestContacts",
+      "type": "DWord",
+      "value": 0,
+      "description": "Stop Windows from harvesting contacts for typing personalization"
+    },
+    {
+      "category": "ram_bloat",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy",
+      "name": "LetAppsRunInBackground",
+      "type": "DWord",
+      "value": 2,
+      "description": "Force-deny idle background UWP apps (prevents RuntimeBroker RAM sprawl; Win32 services, Defender, Update & foreground apps unaffected)"
+    },
+    {
+      "category": "telemetry",
       "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AdvertisingInfo",
       "name": "DisabledByGroupPolicy",
       "type": "DWord",

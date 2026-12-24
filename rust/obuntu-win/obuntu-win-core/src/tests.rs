@@ -847,3 +847,74 @@ fn phase2_clipboard_ring_notify_usb_and_security_summary_work() {
     sec.compute_overall_status();
     assert_eq!(sec.overall_status, "attention");
 }
+
+#[test]
+fn phase3_sys_parsers_and_bloat_audit_estimates_work() {
+    use crate::subsystems::{
+        parse_netsh_wlan_interfaces, parse_powercfg_active_scheme, BloatAuditReport,
+    };
+
+    let wlan_sample = r#"
+There is 1 interface on the system:
+
+    Name                   : Wi-Fi
+    State                  : connected
+    SSID                   : Obuntu-5G
+    Signal                 : 88%
+"#;
+    let (conn, ssid, sig) = parse_netsh_wlan_interfaces(wlan_sample);
+    assert!(conn);
+    assert_eq!(ssid.as_deref(), Some("Obuntu-5G"));
+    assert_eq!(sig, Some(88));
+    assert_eq!(parse_netsh_wlan_interfaces("State : disconnected"), (false, None, None));
+
+    assert_eq!(
+        parse_powercfg_active_scheme("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"),
+        "balanced"
+    );
+    assert_eq!(
+        parse_powercfg_active_scheme("Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance)"),
+        "performance"
+    );
+    assert_eq!(
+        parse_powercfg_active_scheme("Power Scheme GUID: a1841308-3541-4fab-bc81-f71556f20b4a  (Power saver)"),
+        "saver"
+    );
+
+    let mut audit = BloatAuditReport {
+        os_name: "Windows 11 Home (26H2)".into(),
+        used_ram_mb: 2050,
+        total_ram_mb: 16384,
+        process_count: 151,
+        svchost_count: 72,
+        svchost_ram_mb: 420,
+        svchost_split_kb: Some(33_554_432),
+        svchost_reboot_pending: true,
+        mem_compression_mb: 120,
+        explorer_ram_mb: 0,
+        waste_ram_mb: 30,
+        active_slimmable_services: vec!["Spooler".into(), "WwanSvc".into()],
+        active_telemetry_autologgers: vec!["ReadyBoot".into(), "DiagLog".into()],
+        windows_edb_mb: 640,
+        reclaimable_cache_mb: 250,
+        hiberfil_mb: 6400,
+        pagefile_mb: 4096,
+        superseded_oem_drivers: 3,
+        estimated_reclaimable_ram_mb: 0,
+        estimated_reclaimable_disk_mb: 0,
+    };
+    audit.compute_estimates();
+    assert!(audit.estimated_reclaimable_ram_mb >= 400);
+    assert!(audit.estimated_reclaimable_disk_mb >= 1400);
+
+    // Confirm new privacy/background-app policies parsed cleanly
+    let priv_m = PrivacyManifest::embedded().unwrap();
+    assert!(priv_m
+        .registry_policies
+        .iter()
+        .any(|p| p.name == "LetAppsRunInBackground" && p.value == serde_json::json!(2)));
+    assert!(priv_m
+        .registry_policies
+        .iter()
+        .any(|p| p.name == "DisableOneSettingsDownloads"));
+}

@@ -63,6 +63,7 @@ class ObuntuWindowsTests(unittest.TestCase):
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_index.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_linux.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_ops.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_sys.rs",
             REPO_ROOT / "docs/OBUNTU-WINDOWS.md",
             REPO_ROOT / "docs/RUST-SUBSYSTEMS-AND-EXTREME-SLIM-PLAN.md",
         ]
