@@ -1,66 +1,48 @@
 # Obuntu for Windows
 
-**Genuine Windows 10/11 underneath. Zero `explorer.exe`, zero WebView2, zero .NET, zero WSL2 VM bloat — pure native Rust Obuntu desktop, Flea 0.6.0, Hyprland-parity WM, and zero-VM Obuntu native layer on top.**
+**Genuine Windows 10/11 underneath. Zero `explorer.exe`, zero WebView2, zero .NET, zero WSL2 VM bloat — running the real Obuntu QML desktop (`quickshell.exe`), real GPU-accelerated GPUI Flea (`flea-gui.exe`), Hyprland-parity WM (`obuntu-win-wm.exe`), and pure native Rust Windows subsystem replacements on top.**
 
-Canonical themes, CLI/SDK privacy opt-outs, Hyprland configs, Quickshell UI tokens, and Flea plugins are **pulled directly from [`obuntu-os/obuntu`](https://github.com/obuntu-os/obuntu)** via [`scripts/sync-from-obuntu.py`](scripts/sync-from-obuntu.py), keeping Windows and Linux Obuntu 1:1 in lockstep.
+Canonical themes, CLI/SDK privacy opt-outs, Hyprland configs, **all 72 real Obuntu Quickshell `.qml` files**, and Flea plugins are **pulled directly from [`obuntu-os/obuntu`](https://github.com/obuntu-os/obuntu)** via [`scripts/sync-from-obuntu.py`](scripts/sync-from-obuntu.py), keeping Windows and Linux Obuntu 1:1 in lockstep.
+
+## Multi-Repo Native Platform Layers (Zero Separate UIs)
+
+| Component | Repository & Branch | What Runs on Windows |
+|---|---|---|
+| **Real Quickshell (All 72 `.qml` Files)** | [`obuntu-os/quickshell`](https://github.com/obuntu-os/quickshell/pull/1) (`feat/windows-layer`) | Native Windows Qt6/QML (`quickshell.exe` + `qs.exe`, Direct3D 11 RHI + Win32 AppBar + `Quickshell.Hyprland` IPC) running Obuntu's exact `shell.qml`, `TopBar.qml`, `Dock.qml`, `SecurityCenter.qml`, `QuickPanel.qml`, `NotifyCenter.qml`, `Late.qml`, `center.qml`, `setup-gui.qml`, and `~/.config/quickshell/obuntu/plugins/*/shell.qml`. |
+| **Real GPUI Flea 0.6.0** | [`obuntu-os/flea`](https://github.com/obuntu-os/flea/pull/1) (`feat/windows-layer`) + [`obuntu-os/gpui-omarchy`](https://github.com/obuntu-os/gpui-omarchy) (`feat/windows-platform`) | 100% real GPU-accelerated GPUI `flea-gui.exe` (Direct3D 11 + DirectWrite) + native Windows `flea.exe --backend` (live recursive NTFS folder sizes, Recycle Bin, `ShellExecuteW`, Plugin Protocol v1, official `obuntu.tailscale` / `obuntu.android` / `obuntu.appimage` plugins). |
+| **Hyprland WM, Rust Subsystems & Extreme Slimming** | [`obuntu-os/obuntu-windows`](https://github.com/obuntu-os/obuntu-windows) (`main`) | Native Rust `obuntu-win.exe`, `obuntu-win-wm.exe`, `obuntu-win-shell.exe`, `obuntu-win-files.exe` (Phases 1–6 + Rebootless Patching + 63 QML/Linux command shims). |
 
 ## Highlights
 
-- **Exact Obuntu Linux UI/UX & Customization Config Parity (`~/.config/...`)**:
-  - **24px Flush Obsidian Top Bar** (`TopBar.qml` parity), **36px Monochrome Vector Command Dock** (`Dock.qml` parity with real Win32 `HICON` app icons), and **Native Obuntu Wallpaper Surface** (`--wallpaper` `hyprpaper` twin with all 12 official Obuntu wallpapers, zero desktop icons, and `Inter` / `JetBrains Mono` / `Symbols Nerd Font Mono` fonts) hot-reloading `~/.config/obuntu/{bar,dock,dock-settings,appearance}.json` & `current/shell.json`
-  - **Hyprland-Parity Win32/DWM Tiling WM** running UIPI-free (`-RunLevel Highest` watchdog) so even elevated Admin windows tile cleanly, parsing real `~/.config/hypr/hyprland.conf`, `user.conf`, `windowrules.conf`, and `bindings.conf` (`Alt+Shift+R` live reload), with `special:minimized` hiding (zero Win95 bottom-left stub!) and **Obuntu Print Screen Snipping** (`Print` region `--snip`, `Shift+Print` full screen, `Ctrl+Print` active window -> clipboard + `Pictures\Screenshots\obuntu-*.bmp`)
-  - **Flea 0.6.0 Native Windows Layer ([`obuntu-os/flea` `feat/windows-layer`](https://github.com/obuntu-os/flea/tree/feat/windows-layer))**: Builds official `flea.exe` + `flea-gui.exe` directly from the Flea fork (`crates/flea-windows/` + `packaging/windows/`, embedding canonical `keys.toml` and `i18n/en/flea.json`, with live async recursive folder sizes, `Modified` column, and Obuntu typography), automatically preferred by the Dock, WM (`Alt+E`), `flea` shim, and directory handler (with built-in `obuntu-win-files.exe` fallback). Reads flat `~/.config/flea/colors.toml`, `config.toml`, `tags.json`, and `~/.config/flea/plugins/<id>/manifest.json` (Plugin Protocol v1 `rail-section` & `menu-action`).
-  - **Portable Plugins**: Auto-discovers `~/.config/quickshell/obuntu/plugins/` (both `plugin.json` and `shell.qml` fallback)
-- **Extreme Security-Safe RAM, Process & Disk Slimming (`obuntu-win slim`)**:
-  - Consolidates `svchost.exe` process sprawl (`SvcHostSplitThresholdInKB` -> collapses ~90 `svchost` down to ~20), disables `MMAgent` (`Memory Compression` / pre-launch waste), strips 48+ non-security Windows services + 11 per-user `*UserSvc` templates + 18 OEM telemetry daemons, disables DWM transparency/animations + NTFS LastAccess writes, sweeps unused Optional Capabilities, and optionally runs `DISM /StartComponentCleanup`, official Microsoft `CompactOS` (`compact /CompactOS:always`), and `powercfg /h off` (`--no-hiberfil`)
-  - Self-healing Task Scheduler watchdog (`ObuntuWinShellWatchdog`), close-protected Top Bar & Dock, instant rollback (`obuntu-win shell restore` / `snapshot restore latest`)
-  - Browser selector (`zen`, `brave`, `firefox`, `librewolf`, `vivaldi`, `chromium`, `chrome`) + safe Microsoft Edge & IE11 removal once an alternative browser is verified
-  - Windows Update (`wuauserv`/`UsoSvc`/`DoSvc`/`TrustedInstaller`), Windows Defender (`WinDefend`/`SecHealthUI`), Firewall (`mpssvc`/`BFE`), UAC (`EnableLUA=1`/`Appinfo`), Windows Hello (`WbioSrvc`), BitLocker (`BDESVC`), and Secure Boot remain **100% intact**
+- **Real Obuntu QML Desktop & Hyprland Config Parity (`~/.config/...`)**:
+  - Supervisor launches real **`quickshell.exe -p %LOCALAPPDATA%\Obuntu\quickshell\shell.qml`** alongside `--wallpaper` (`hyprpaper` twin with all 12 official Obuntu wallpapers, zero desktop icons, and `Inter` / `JetBrains Mono` / `Symbols Nerd Font Mono` fonts) and UIPI-free **`obuntu-win-wm.exe`** (`-RunLevel Highest` watchdog).
+  - **63 Zero-VM Native Shims** (`wpctl`, `brightnessctl`, `nmcli`, `wl-copy`/`wl-paste`, `xdg-open`, `notify-send`, `obuntu-security`, `obuntu-secureboot`, `obuntu-malware`, `obuntu-netinfo`, `obuntu-display`, `obuntu-window`, `obuntu-dock`, `obuntu-theme-set`, `hyprctl`, `qs`, `quickshell`, `flea`, `apt`, `dpkg`, `systemctl`, ...) drive all 72 Obuntu `.qml` files at sub-2ms latency via direct Win32/COM APIs.
+- **Extreme Security-Safe RAM (< 3 GB OS Baseline), Process & Disk Slimming (`obuntu-win slim`)**:
+  - Consolidates `svchost.exe` (`SvcHostSplitThresholdInKB`), disables `MMAgent` (`Memory Compression` / `PageCombining` / `ApplicationPreLaunch`) per-flag, flushes OS standby page lists via native NTDLL `NtSetSystemInformation(SystemMemoryListInformation)`, tunes kernel memory management (`DisablePagingExecutive=0`, `LargeSystemCache=0`, `EnablePrefetcher=0`, `EnableTransparency=0`), strips 65+ non-security services, 11 per-user `*UserSvc` templates, 57 bloat scheduled tasks, 11 telemetry ETW AutoLoggers, superseded OEM DriverStore packages (`--prune-drivers`), and optionally runs `DISM /StartComponentCleanup`, `CompactOS`, `powercfg /h off`, and `pagefile.sys` cap.
+  - **Native Rust Subsystem Replacements (Phases 1–6 + Rebootless Patching)**:
+    - AVX2/SSE4.2 SIMD NTFS MFT/USN indexer (`obuntu-win index` / `search`, replaces `WSearch`)
+    - RAM-only 25-item clipboard ring (`obuntu-win clip`, replaces `cbdhsvc`) & local notify pipe (`obuntu-win notify`, replaces `WpnService`)
+    - Sub-2ms Win32 Core Audio COM (`obuntu-win sys audio|power|network`), `bloat-audit`, `startup`, `logs`, `display` (Kelvin Night Light), `netstat`, `storage` (SSE4.2 CRC32C dupes), `service`, `hw`, `devices` (safe Win32 USB eject), `env`, `tasks`, `firewall`, `apps`, and `update|patch` (rebootless patching & zero-drop hot-reload).
+  - **Hard Security Invariants 100% Intact**: Windows Update (`wuauserv`/`UsoSvc`/`DoSvc`/`TrustedInstaller`), Microsoft Defender (`WinDefend`/`SecHealthUI`), Firewall (`mpssvc`/`BFE`), UAC (`EnableLUA=1`/`Appinfo`), Windows Hello (`WbioSrvc`), BitLocker (`BDESVC`), Secure Boot, `EdgeWebView`, and rollback snapshots.
 - **AI Control, 19-Tool Local MCP & Complete Windows AI Removal**:
-  - Strips Windows built-in AI (22 HKCU/HKLM policies + Copilot, Recall, Click to Do, Paint/Notepad AI, AIFabric)
-  - Opt-in local stdio JSON-RPC 2.0 MCP server (`obuntu-win mcp --computer`), PII redactor, mouse-yank override, and `obuntu-win ai diagnose`
-- **Optional Zero-VM Obuntu Native Layer (Like WSL Should Have Been)**:
-  - Enable once with `obuntu-win linux enable` (or interactive setup option `9)`): **0 MB `vmmemWSL`**, no Hyper-V VM, direct NTFS & `127.0.0.1` localhost, instant startup
-  - Native `obuntu` POSIX shell + 37 command shims (`obuntu`, `bash`, `sh`, `apt`, `dpkg`, `sudo`, `systemctl`, `journalctl`, `ls`, `grep`, `free`, `df`, `uname`, `flea`, `obuntu-*`) + native Rust `.deb` package engine + optional `obuntu-win linux purge-wsl`
+  - Strips Windows built-in AI (22 HKCU/HKLM policies + Copilot, Recall, Click to Do, Paint/Notepad AI, AIFabric); provides opt-in local stdio JSON-RPC 2.0 MCP server (`obuntu-win mcp --computer`), PII redactor, mouse-yank override, and `obuntu-win ai diagnose`.
 - **Zero Windows ISO Redistribution**: Local BYO-ISO slimmer in [`windows/scripts/build-slim-iso.ps1`](windows/scripts/build-slim-iso.ps1).
 
 ## Quick Start — Native GUI Setup App OR PowerShell Arrow-Key TUI
 
 ```powershell
-# Option A: Native Rust GUI Setup App (zero WebView2 / zero Electron / zero extra installs)
-.\dist\windows\obuntu-win.exe setup
-# (or from PowerShell: .\scripts\obuntu-windows.ps1 -Gui)
-
-# Option B: Interactive PowerShell Arrow-Key TUI ([G] switches to Native GUI App anytime)
+# Option A: Interactive PowerShell Arrow-Key TUI (auto-fetches real Quickshell + GPUI Flea bundles; [G] switches to Native GUI App)
 .\scripts\obuntu-windows.ps1
 
-# Option C: Direct CLI
+# Option B: Unattended Explorer-Free Apply with Real Quickshell + Real GPUI Flea
+.\scripts\obuntu-windows.ps1 -Defaults -Profile workstation -ShellMode replace -Theme obuntu-obsidian -Browser auto -DeepDiskSlim
+
+# Option C: Direct Rust CLI
 .\dist\windows\obuntu-win.exe doctor
-.\dist\windows\obuntu-win.exe apply --profile workstation --shell replace --theme obuntu-obsidian --browser auto
-.\dist\windows\obuntu-win.exe slim --winsxs --compact-os --no-hiberfil --cap-pagefile 8192
-.\dist\windows\obuntu-win.exe linux enable                 # Optional: enable zero-VM native Obuntu shell & commands
+.\dist\windows\obuntu-win.exe slim --no-hiberfil --cap-pagefile 8192 --prune-drivers
+.\dist\windows\obuntu-win.exe bloat-audit
+.\dist\windows\obuntu-win.exe update --check
+.\dist\windows\obuntu-win.exe linux enable
 ```
 
-## Syncing Customizations from `obuntu-os/obuntu`
-
-```bash
-# Pull latest 27 themes, CLI privacy opt-outs, Hyprland configs, Quickshell tokens & Flea plugins:
-python3 scripts/sync-from-obuntu.py
-
-# Or sync from a local checkout:
-python3 scripts/sync-from-obuntu.py --obuntu-repo ../obuntu
-```
-
-## Building From Source
-
-```bash
-# On Linux (cross-compiles all 4 static MSVC PE32+ EXEs into dist/windows/):
-./scripts/build-obuntu-windows.sh
-
-# On Windows (native MSVC):
-cd rust\obuntu-win
-cargo test --workspace
-cargo build --release --workspace
-```
-
-See [docs/OBUNTU-WINDOWS.md](docs/OBUNTU-WINDOWS.md) and [windows/flea/PORTING-PLAN.md](windows/flea/PORTING-PLAN.md) for full details.
+See [docs/OBUNTU-WINDOWS.md](docs/OBUNTU-WINDOWS.md), [docs/RUST-SUBSYSTEMS-AND-EXTREME-SLIM-PLAN.md](docs/RUST-SUBSYSTEMS-AND-EXTREME-SLIM-PLAN.md), and [docs/REBOOTLESS-PATCHING.md](docs/REBOOTLESS-PATCHING.md) for full details.
