@@ -21,6 +21,8 @@ mod win_phase5;
 #[cfg(windows)]
 mod win_qml_bridge;
 #[cfg(windows)]
+mod win_qml_extra;
+#[cfg(windows)]
 mod win_sys;
 #[cfg(windows)]
 mod win_update;

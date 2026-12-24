@@ -187,26 +187,75 @@ pub fn purge_windows_builtin_ai(dry_run: bool) -> Result<(), String> {
         .filter(|p| !appx_manifest.is_protected(p))
         .collect();
     if !safe_pkgs.is_empty() {
-        let lit = safe_pkgs
-            .iter()
-            .map(|p| format!("'{}'", p.replace('\'', "")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let ps = format!(
-            "$pkgs = @({lit}); foreach ($n in $pkgs) {{ \
-               Get-AppxPackage -AllUsers -Name $n -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
-               Get-AppxPackage -Name $n -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
-               Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -eq $n }} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null; \
-             }}; \
-             Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\WindowsAI\\*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null; \
-             Get-ScheduledTask -TaskPath '\\Microsoft\\Windows\\Recall\\*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null; \
-             $rf = Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction SilentlyContinue; \
-             if ($rf -and $rf.State -eq 'Enabled') {{ Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction SilentlyContinue | Out-Null }}"
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        // 1. Disable WindowsAI & Recall scheduled tasks natively via schtasks.exe (zero PowerShell!)
+        if let Ok(out) = Command::new("schtasks.exe")
+            .args(["/Query", "/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let tn = line
+                    .split("\",\"")
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .trim();
+                let low = tn.to_ascii_lowercase();
+                if low.starts_with(r"\microsoft\windows\windowsai\")
+                    || low.starts_with(r"\microsoft\windows\recall\")
+                {
+                    let _ = Command::new("schtasks.exe")
+                        .args(["/Change", "/TN", tn, "/Disable"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+            }
+        }
+        // 2. Disable Recall optional feature natively via dism.exe ONLY if currently Enabled (zero PowerShell!)
+        let recall_enabled = Command::new("dism.exe")
+            .args(["/Online", "/Get-FeatureInfo", "/FeatureName:Recall"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                s.contains("state : enabled")
+            })
+            .unwrap_or(false);
+        if recall_enabled {
+            let _ = Command::new("dism.exe")
+                .args(["/Online", "/Disable-Feature", "/FeatureName:Recall", "/Remove", "/Quiet", "/NoRestart"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        // 3. Pre-check installed AppX names natively via Registry so PowerShell spawns ONLY if Copilot/Recall AppX actually exists
+        let installed = crate::win_native::list_installed_appx_names_native();
+        let has_match = installed.is_empty()
+            || installed.iter().any(|pkg| {
+                let low = pkg.to_ascii_lowercase();
+                safe_pkgs
+                    .iter()
+                    .any(|pat| low.contains(&pat.trim_matches('*').to_ascii_lowercase()))
+            });
+        if has_match {
+            let lit = safe_pkgs
+                .iter()
+                .map(|p| format!("'{}'", p.replace('\'', "")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let ps = format!(
+                "$pkgs = @({lit}); foreach ($n in $pkgs) {{ \
+                   Get-AppxPackage -AllUsers -Name $n -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
+                   Get-AppxPackage -Name $n -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
+                   Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object {{ $_.DisplayName -eq $n }} | Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null; \
+                 }}"
+            );
+            let _ = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
     }
 
     println!("[ai-purge] Applied {applied}/{} Windows AI disable policies and swept Copilot/Recall/ClickToDo/AIFabric.", WINDOWS_AI_POLICIES.len());

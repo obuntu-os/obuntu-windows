@@ -115,17 +115,17 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "pactl" => Some(handle_pactl(args)),
         "powerprofilesctl" => Some(handle_powerprofilesctl(args)),
         "obuntu-ai" => Some(handle_obuntu_ai(args)),
-        "obuntu-ai-usage" => Some(handle_obuntu_ai_usage()),
+        "obuntu-ai-usage" => Some(crate::win_qml_extra::handle_obuntu_ai_usage(args)),
         "obuntu-ai-setup" | "obuntu-ai-accounts" | "obuntu-ai-signin" | "obuntu-ai-studio"
-        | "obuntu-agent-layer" => Some(handle_obuntu_ai_aux(cmd)),
+        | "obuntu-agent-layer" => Some(crate::win_qml_extra::handle_obuntu_ai_aux(cmd, args)),
         "obuntu-setup" => Some(handle_obuntu_setup(args)),
         "obuntu-quick-actions" => Some(handle_obuntu_menu(&[])),
         "obuntu-awake" => Some(handle_obuntu_awake(args)),
         "obuntu-toggle" => Some(handle_obuntu_toggle(args)),
         "obuntu-clipboard" => Some(handle_obuntu_clipboard(args)),
         "obuntu-hotkeys" => Some(handle_obuntu_hotkeys(args)),
-        "obuntu-icons" => Some(handle_obuntu_icons()),
-        "obuntu-heavy" => Some(handle_obuntu_heavy(args)),
+        "obuntu-icons" => Some(crate::win_qml_extra::handle_obuntu_icons(args)),
+        "obuntu-heavy" => Some(crate::win_qml_extra::handle_obuntu_heavy(args)),
         "obuntu-computer-esc" => Some(crate::win_ai::computer_stop(true)),
         "obuntu-default-apps" => Some(handle_obuntu_default_apps(args)),
         "obuntu-restart" => Some(handle_obuntu_restart(args)),
@@ -143,12 +143,20 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "obuntu-win-tool" => Some(handle_obuntu_win_tool(args)),
         "obuntu-winapp" => Some(handle_obuntu_winapp(args)),
         "obuntu-mic-level" => Some(handle_obuntu_mic_level(args)),
-        "obuntu-voice" | "obuntu-voice-models" | "obuntu-voice-profiles" | "obuntu-dictate"
-        | "obuntu-phone" | "obuntu-share-picker" | "obuntu-lockwatch"
-        | "obuntu-zoom" | "obuntu-desktop" | "obuntu-enterprise"
-        | "obuntu-form" | "obuntu-project" | "obuntu-remote" | "obuntu-trivy" => {
-            Some(handle_obuntu_optional_json(cmd, args))
-        }
+        "obuntu-voice" => Some(crate::win_qml_extra::handle_obuntu_voice(args)),
+        "obuntu-voice-models" => Some(crate::win_qml_extra::handle_obuntu_voice_models(args)),
+        "obuntu-voice-profiles" => Some(crate::win_qml_extra::handle_obuntu_voice_profiles(args)),
+        "obuntu-dictate" => Some(crate::win_qml_extra::handle_obuntu_dictate(args)),
+        "obuntu-phone" => Some(crate::win_qml_extra::handle_obuntu_phone(args)),
+        "obuntu-share-picker" => Some(crate::win_qml_extra::handle_obuntu_share_picker(args)),
+        "obuntu-lockwatch" => Some(crate::win_qml_extra::handle_obuntu_lockwatch(args)),
+        "obuntu-zoom" => Some(crate::win_qml_extra::handle_obuntu_zoom(args)),
+        "obuntu-desktop" => Some(crate::win_qml_extra::handle_obuntu_desktop(args)),
+        "obuntu-enterprise" => Some(crate::win_qml_extra::handle_obuntu_enterprise(args)),
+        "obuntu-form" => Some(crate::win_qml_extra::handle_obuntu_form(args)),
+        "obuntu-project" => Some(crate::win_qml_extra::handle_obuntu_project(args)),
+        "obuntu-remote" => Some(crate::win_qml_extra::handle_obuntu_remote(args)),
+        "obuntu-trivy" => Some(crate::win_qml_extra::handle_obuntu_trivy(args)),
         _ => None,
     }
 }
@@ -1597,22 +1605,8 @@ fn handle_obuntu_ai(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_obuntu_ai_usage() -> Result<(), String> {
-    println!("{}", serde_json::json!({ "show": false }));
-    Ok(())
-}
-
-fn handle_obuntu_ai_aux(cmd: &str) -> Result<(), String> {
-    if cmd == "obuntu-ai-accounts" {
-        println!("[]");
-        return Ok(());
-    }
-    if cmd == "obuntu-agent-layer" {
-        println!("{}", serde_json::json!({ "ready": true, "mode": "native-win32" }));
-        return Ok(());
-    }
-    let _ = try_qs_ipc("aihub", "open", &["providers"]);
-    Ok(())
+pub fn try_qs_ipc_pub(target: &str, method: &str, args: &[&str]) -> bool {
+    try_qs_ipc(target, method, args)
 }
 
 fn handle_obuntu_setup(args: &[String]) -> Result<(), String> {
@@ -1628,27 +1622,50 @@ fn handle_obuntu_awake(args: &[String]) -> Result<(), String> {
     let p = obuntu_win_core::theme::default_state_root().join("state/awake.active");
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let active = p.is_file();
-    match sub {
+    let set_power_awake = |on: bool| {
+        let mon = if on { "0" } else { "15" };
+        let stby = if on { "0" } else { "30" };
+        let _ = Command::new("powercfg.exe")
+            .args(["/change", "monitor-timeout-ac", mon])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = Command::new("powercfg.exe")
+            .args(["/change", "standby-timeout-ac", stby])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    };
+    let next = match sub {
         "on" => {
             if let Some(par) = p.parent() {
                 let _ = std::fs::create_dir_all(par);
             }
             let _ = std::fs::write(&p, "manual\n");
+            set_power_awake(true);
+            true
         }
         "off" => {
             let _ = std::fs::remove_file(&p);
+            set_power_awake(false);
+            false
         }
         "force" | "toggle" | "menu" => {
             if active {
                 let _ = std::fs::remove_file(&p);
+                set_power_awake(false);
+                false
             } else {
                 if let Some(par) = p.parent() {
                     let _ = std::fs::create_dir_all(par);
                 }
                 let _ = std::fs::write(&p, "manual\n");
+                set_power_awake(true);
+                true
             }
         }
-        _ => {}
+        _ => active,
+    };
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::json!({ "active": next }));
     }
     Ok(())
 }
@@ -2013,16 +2030,6 @@ fn handle_obuntu_hotkeys(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_obuntu_icons() -> Result<(), String> {
-    println!("{}", serde_json::json!({ "current": "obuntu-mono", "themes": ["obuntu-mono"] }));
-    Ok(())
-}
-
-fn handle_obuntu_heavy(_args: &[String]) -> Result<(), String> {
-    println!("{}", serde_json::json!({ "level": "balanced", "running": [] }));
-    Ok(())
-}
-
 fn handle_obuntu_default_apps(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("sync") {
         return Ok(());
@@ -2167,27 +2174,6 @@ fn handle_obuntu_mic_level(args: &[String]) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-fn handle_obuntu_optional_json(cmd: &str, _args: &[String]) -> Result<(), String> {
-    match cmd {
-        "obuntu-voice" | "obuntu-voice-models" | "obuntu-voice-profiles" => {
-            println!("{}", serde_json::json!({ "supported": false, "models": [], "mics": [], "profiles": [] }));
-        }
-        "obuntu-phone" => {
-            println!("{}", serde_json::json!({ "enabled": false, "urls": [], "devices": [] }));
-        }
-        "obuntu-share-picker" => {
-            println!("[]");
-        }
-        "obuntu-mic-level" => {
-            println!("{}", serde_json::json!({ "level": 0, "ok": true }));
-        }
-        _ => {
-            println!("{{}}");
-        }
-    }
-    Ok(())
 }
 
 fn handle_obuntu_win_tool(args: &[String]) -> Result<(), String> {
