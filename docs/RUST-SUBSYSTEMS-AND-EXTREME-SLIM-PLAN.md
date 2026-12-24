@@ -110,9 +110,9 @@ Beyond the existing 65 services, 12 per-user templates, 24 OEM services, 8 FODs,
   - Expanded manifests (`services.json`, `bloat-appx.json`, `replacements.rs`) with strengthened security guards + ETW AutoLogger pruning + Defender idle CPU tuning + stale `Windows.edb` reclamation
   - New CLI commands: `obuntu-win search`, `obuntu-win index`, `obuntu-win procs`, `obuntu-win print`
   - Shell upgrades: `snip.rs` wired to AVX2/SSE2 SIMD 4K dimmer, upgraded `--perf` process manager (sort modes + `svchost` summary), and `--osd` lightweight themed toast pill
-- **Phase 2 (Next)**:
-  - Native Rust Quick Settings (`obuntu-win-shell --settings`: Core Audio WASAPI endpoint switcher, Wi-Fi `wlanapi`, Brightness `Dxva2`, Power Plan)
-  - Integrated `WM_DEVICECHANGE` USB mount/eject watcher & `AddClipboardFormatListener` 25-item RAM-only clipboard ring inside `obuntu-win-shell`
-  - Local Notification Pipe (`\\.\pipe\obuntu-win-notify`) + `obuntu-win notify`
+- **Phase 2 (Implemented on `feat/rust-subsystems-extreme-slim`)**:
+  - `obuntu-win-core::subsystems`: RAM-only 25-item `ClipboardRing` (SSE4.2 CRC32C dedup + secret redaction, zero disk/cloud), `NotifyQueue` / `\\.\pipe\obuntu-win-notify`, Win32 `WM_DEVICECHANGE` volume decoder (`decode_unitmask_drives`), and `SecurityCenterSummary` (with Windows Update `RebootRequired`/`CBS RebootPending` detection)
+  - Zero-extra-process `WM_DEVICECHANGE` USB arrival/removal OSD watcher + `AddClipboardFormatListener` RAM clipboard ring + `\\.\pipe\obuntu-win-clip` server inside `obuntu-win-shell` Top Bar, upgraded `--clipboard` multi-item RAM ring browser, and `\\.\pipe\obuntu-win-notify` local notification pipe listener inside `--supervisor`
+  - New CLI commands: `obuntu-win notify <title> [body] [--urgency ...]` and `obuntu-win security-status [--json]` (sub-10ms native Rust backend for Obuntu's exact Security Center popup + Top Bar badge), plus `windows_update_reboot` audit check and 16th `vm-verify` step
 - **Phase 3 (Live Verification on Disposable VM -> `DESKTOP-C3CGFUR`)**:
   - Run `obuntu-win vm-verify` + post-reboot footprint measurement (`audit --json`, `procs --group-svchost --json`) in disposable Windows 11 VM, then benchmark on `DESKTOP-C3CGFUR` and publish verified before/after RAM, process, `svchost`, non-paged pool, and disk deltas.

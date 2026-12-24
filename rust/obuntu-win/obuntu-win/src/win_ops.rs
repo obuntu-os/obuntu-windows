@@ -3113,7 +3113,163 @@ pub fn run_audit() -> Vec<AuditCheck> {
         }
     });
 
+    // 8. Windows Update reboot-pending check (visible even without WpnService / Action Center)
+    let (reboot_pending, reboot_reason) = detect_windows_update_reboot_pending();
+    checks.push(if !reboot_pending {
+        AuditCheck {
+            id: "windows_update_reboot".into(),
+            status: "PASS".into(),
+            detail: "No Windows Update reboot pending".into(),
+        }
+    } else {
+        AuditCheck {
+            id: "windows_update_reboot".into(),
+            status: "WARN".into(),
+            detail: format!("Windows Update reboot pending ({reboot_reason})"),
+        }
+    });
+
     checks
+}
+
+fn reg_key_exists(path: &str) -> bool {
+    let Some((hive, subkey)) = parse_hive_and_subkey(path) else {
+        return false;
+    };
+    let sub_w = to_wide(&subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let ok = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) } == 0;
+    if ok {
+        unsafe { RegCloseKey(hkey) };
+    }
+    ok
+}
+
+/// Fast native Win32 Registry check for staged Windows Update / CBS reboots.
+pub fn detect_windows_update_reboot_pending() -> (bool, String) {
+    let mut reasons = Vec::new();
+    if reg_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
+        reasons.push("WindowsUpdate RebootRequired");
+    }
+    if reg_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
+        reasons.push("CBS RebootPending");
+    }
+    if reasons.is_empty() {
+        (false, "none".into())
+    } else {
+        (true, reasons.join(" + "))
+    }
+}
+
+/// Sub-10ms native Rust security + Windows Update snapshot for Obuntu's Security Center popup & Top Bar.
+pub fn collect_security_summary() -> obuntu_win_core::subsystems::SecurityCenterSummary {
+    let wu_ok = reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv", "Start")
+        .map(|v| v != 4)
+        .unwrap_or(false);
+    let wd_ok = reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend", "Start")
+        .map(|v| v != 4)
+        .unwrap_or(false);
+    let fw_ok = reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\mpssvc", "Start") == Some(2);
+    let uac_ok = reg_query_dword(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        "EnableLUA",
+    ) == Some(1);
+    let tel_min = reg_query_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        "AllowTelemetry",
+    ) == Some(0);
+    let recall_off = reg_query_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        "DisableAIDataAnalysis",
+    ) == Some(1);
+    let secure_boot = reg_query_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+        "UEFISecureBootEnabled",
+    )
+    .map(|v| v == 1);
+    let (reboot_pending, reboot_reason) = detect_windows_update_reboot_pending();
+    let fp = collect_footprint();
+
+    let mut summary = obuntu_win_core::subsystems::SecurityCenterSummary {
+        overall_status: String::new(),
+        defender_service_ok: wd_ok,
+        firewall_service_ok: fw_ok,
+        uac_enabled: uac_ok,
+        windows_update_ok: wu_ok,
+        update_reboot_pending: reboot_pending,
+        update_reboot_reason: reboot_reason,
+        telemetry_minimised: tel_min,
+        recall_disabled: recall_off,
+        explorer_free: !fp.explorer_running,
+        secure_boot_enabled: secure_boot,
+        bitlocker_protected: None,
+    };
+    summary.compute_overall_status();
+    summary
+}
+
+/// Sends a local desktop notification to `\\.\pipe\obuntu-win-notify` (replaces WpnService),
+/// falling back directly to `obuntu-win-shell.exe --osd` if the supervisor isn't running.
+pub fn send_local_notification(
+    title: &str,
+    body: &str,
+    urgency: obuntu_win_core::subsystems::NotifyUrgency,
+) -> Result<(), String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let msg = obuntu_win_core::subsystems::NotifyMessage {
+        title: title.to_string(),
+        body: body.to_string(),
+        urgency,
+        timestamp_unix: ts,
+    };
+    let pipe_w = to_wide(obuntu_win_core::subsystems::NOTIFY_PIPE_NAME);
+    let handle = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+        if let Ok(line) = encode_line(&msg) {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    line.as_ptr(),
+                    line.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            unsafe { CloseHandle(handle) };
+            if ok != 0 {
+                return Ok(());
+            }
+        } else {
+            unsafe { CloseHandle(handle) };
+        }
+    }
+    // Fallback: spawn lightweight OSD pill directly
+    let cur_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let bin_dir = default_state_root().join("bin");
+    let shell = if cur_dir.join("obuntu-win-shell.exe").is_file() {
+        cur_dir.join("obuntu-win-shell.exe")
+    } else {
+        bin_dir.join("obuntu-win-shell.exe")
+    };
+    let _ = Command::new(shell).args(["--osd", &msg.format_osd_line()]).spawn();
+    Ok(())
 }
 
 pub fn send_wm_ipc(cmd: &WmCommand) -> Option<WmResponse> {
@@ -3473,6 +3629,25 @@ pub fn run_vm_verify() -> (bool, Vec<VerifyStep>) {
             crc_ok,
             rt_ok,
             al_ok
+        ),
+    });
+
+    // 16. Phase 2 subsystems: RAM-only ClipboardRing, USB unitmask decoder, NotifyQueue & SecurityCenterSummary
+    let mut ring = obuntu_win_core::subsystems::ClipboardRing::with_default_capacity();
+    ring.push("token=secret_abc123456", 1);
+    let ring_ok = ring.len() == 1
+        && ring.items()[0].secret_count >= 1
+        && ring.redact_item(0).is_some()
+        && ring.items()[0].secret_count == 0;
+    let usb_ok = obuntu_win_core::subsystems::decode_unitmask_drives((1 << 4) | (1 << 5)) == vec!['E', 'F'];
+    let sec = collect_security_summary();
+    let sec_ok = sec.defender_service_ok && sec.windows_update_ok && sec.uac_enabled;
+    steps.push(VerifyStep {
+        name: "phase2_subsystems_ring_notify_usb".into(),
+        passed: ring_ok && usb_ok && sec_ok,
+        detail: format!(
+            "ClipboardRing={ring_ok} UsbDecoder={usb_ok} SecuritySummary={} UpdateRebootPending={}",
+            sec.overall_status, sec.update_reboot_pending
         ),
     });
 

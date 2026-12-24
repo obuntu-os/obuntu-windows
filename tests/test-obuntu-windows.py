@@ -54,6 +54,7 @@ class ObuntuWindowsTests(unittest.TestCase):
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/redact.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/replacements.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/simd_ops.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/subsystems.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/wm_config.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-wm/src/win_wm.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-shell/src/win_shell.rs",

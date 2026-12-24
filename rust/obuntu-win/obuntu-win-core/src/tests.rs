@@ -762,3 +762,88 @@ Driver Version:     06/21/2006 10.0.26100.1
     assert!(appx.is_protected("Microsoft.Windows.Apprep.ChxApp"));
     assert!(appx.is_protected("Microsoft.WebpImageExtension"));
 }
+
+#[test]
+fn phase2_clipboard_ring_notify_usb_and_security_summary_work() {
+    use crate::subsystems::{
+        decode_unitmask_drives, ClipboardRing, NotifyMessage, NotifyQueue, NotifyUrgency,
+        SecurityCenterSummary,
+    };
+
+    // 1. RAM-only ClipboardRing deduplication, ordering, secret detection, redaction & wipe
+    let mut ring = ClipboardRing::new(3);
+    assert!(ring.push("hello world", 100));
+    assert!(!ring.push("hello world", 101), "duplicate top entry should be ignored");
+    assert!(ring.push("token=supersecret9999 test@example.com", 102));
+    assert_eq!(ring.items()[0].secret_count, 2);
+    assert!(ring.push("third item", 103));
+    assert!(ring.push("fourth item", 104));
+    assert_eq!(ring.len(), 3, "ring must stay bounded to max_items");
+    assert_eq!(ring.items()[0].text, "fourth item");
+
+    // Re-pushing existing item promotes it to top without duplicating
+    assert!(ring.push("third item", 105));
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.items()[0].text, "third item");
+
+    // In-place secret redaction
+    let redacted = ring.redact_item(2).expect("secret entry");
+    assert!(!redacted.contains("supersecret9999"));
+    assert_eq!(ring.items()[2].secret_count, 0);
+
+    ring.wipe();
+    assert!(ring.is_empty());
+
+    // 2. Local Notification Queue & DND rules
+    let mut q = NotifyQueue::default();
+    let m1 = NotifyMessage {
+        title: "USB Mounted".into(),
+        body: "E:\\ ready".into(),
+        urgency: NotifyUrgency::Normal,
+        timestamp_unix: 100,
+    };
+    assert_eq!(m1.format_osd_line(), "USB Mounted: E:\\ ready");
+    assert!(q.push(m1));
+    q.dnd = true;
+    assert!(!q.push(NotifyMessage {
+        title: "Info".into(),
+        body: "muted".into(),
+        urgency: NotifyUrgency::Normal,
+        timestamp_unix: 101,
+    }));
+    assert!(q.push(NotifyMessage {
+        title: "Update Reboot".into(),
+        body: "Security patch staged".into(),
+        urgency: NotifyUrgency::Critical,
+        timestamp_unix: 102,
+    }));
+    assert_eq!(q.history().len(), 3);
+
+    // 3. Win32 DEV_BROADCAST_VOLUME unitmask decoder
+    assert_eq!(decode_unitmask_drives(0), Vec::<char>::new());
+    assert_eq!(decode_unitmask_drives((1 << 2) | (1 << 4) | (1 << 25)), vec!['C', 'E', 'Z']);
+
+    // 4. SecurityCenterSummary status transitions
+    let mut sec = SecurityCenterSummary {
+        overall_status: String::new(),
+        defender_service_ok: true,
+        firewall_service_ok: true,
+        uac_enabled: true,
+        windows_update_ok: true,
+        update_reboot_pending: false,
+        update_reboot_reason: String::new(),
+        telemetry_minimised: true,
+        recall_disabled: true,
+        explorer_free: true,
+        secure_boot_enabled: Some(true),
+        bitlocker_protected: Some(true),
+    };
+    sec.compute_overall_status();
+    assert_eq!(sec.overall_status, "secure");
+    sec.update_reboot_pending = true;
+    sec.compute_overall_status();
+    assert_eq!(sec.overall_status, "update-pending");
+    sec.defender_service_ok = false;
+    sec.compute_overall_status();
+    assert_eq!(sec.overall_status, "attention");
+}

@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod redact;
 pub mod replacements;
 pub mod simd_ops;
+pub mod subsystems;
 pub mod theme;
 pub mod wm_config;
 

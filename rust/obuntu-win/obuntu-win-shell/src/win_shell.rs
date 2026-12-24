@@ -21,6 +21,10 @@ use obuntu_win_core::plugins::{
     discover_all_plugins, parse_plugin_stdout, resolve_plugin_color,
 };
 use obuntu_win_core::redact::redact_secrets;
+use obuntu_win_core::subsystems::{
+    decode_unitmask_drives, ClipPipeRequest, ClipPipeResponse, ClipboardEntry, ClipboardRing,
+    NotifyMessage, NotifyQueue, CLIPBOARD_PIPE_NAME, NOTIFY_PIPE_NAME,
+};
 use obuntu_win_core::theme::{
     default_state_root, hex_to_colorref, load_active_theme, on_color, Theme, ThemeCatalog,
 };
@@ -33,8 +37,8 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, FILETIME, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -48,9 +52,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+    RemoveClipboardFormatListener, SetClipboardData,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -96,6 +106,238 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const TIMER_REFRESH: usize = 1;
 const CF_UNICODETEXT: u32 = 13;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WM_DEVICECHANGE_MSG: u32 = 0x0219;
+const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+const DBT_DEVTYP_VOLUME: u32 = 0x0000_0002;
+
+#[repr(C)]
+struct DevBroadcastHdr {
+    dbch_size: u32,
+    dbch_devicetype: u32,
+    dbch_reserved: u32,
+}
+
+#[repr(C)]
+struct DevBroadcastVolume {
+    dbcv_size: u32,
+    dbcv_devicetype: u32,
+    dbcv_reserved: u32,
+    dbcv_unitmask: u32,
+    dbcv_flags: u16,
+}
+
+static CLIP_RING: OnceLock<Mutex<ClipboardRing>> = OnceLock::new();
+
+fn clip_ring() -> &'static Mutex<ClipboardRing> {
+    CLIP_RING.get_or_init(|| Mutex::new(ClipboardRing::with_default_capacity()))
+}
+
+fn spawn_osd_message(msg: &str) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| sibling_exe("obuntu-win-shell.exe"));
+    let _ = Command::new(exe)
+        .args(["--osd", msg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+/// Tiny RAM-only named pipe server (`\\.\pipe\obuntu-win-clip`) run inside the Top Bar process
+/// so `--clipboard` can browse/redact/wipe the 25-item RAM ring with zero disk persistence.
+fn spawn_clipboard_pipe_server() {
+    std::thread::spawn(|| {
+        let pipe_w = to_wide(CLIPBOARD_PIPE_NAME);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                4,
+                16384,
+                16384,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+            return;
+        }
+        loop {
+            let ok_conn = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+            let connected = ok_conn != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if connected {
+                let mut buf = vec![0u8; 8192];
+                let mut read_n = 0u32;
+                let ok_r = unsafe {
+                    ReadFile(
+                        pipe,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read_n,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok_r != 0 && read_n > 0 {
+                    let line = String::from_utf8_lossy(&buf[..read_n as usize]);
+                    let resp = match decode_line::<ClipPipeRequest>(&line) {
+                        Ok(req) => {
+                            let mut entries = Vec::new();
+                            if let Ok(mut ring) = clip_ring().lock() {
+                                match req {
+                                    ClipPipeRequest::List => {}
+                                    ClipPipeRequest::Push { text } => {
+                                        ring.push(&text, now_unix());
+                                    }
+                                    ClipPipeRequest::Redact { index } => {
+                                        ring.redact_item(index);
+                                    }
+                                    ClipPipeRequest::Wipe => {
+                                        ring.wipe();
+                                    }
+                                }
+                                entries = ring.items().to_vec();
+                            }
+                            ClipPipeResponse { ok: true, entries }
+                        }
+                        Err(_) => ClipPipeResponse {
+                            ok: false,
+                            entries: Vec::new(),
+                        },
+                    };
+                    if let Ok(wire) = encode_line(&resp) {
+                        let mut written = 0u32;
+                        unsafe {
+                            WriteFile(
+                                pipe,
+                                wire.as_ptr(),
+                                wire.len() as u32,
+                                &mut written,
+                                std::ptr::null_mut(),
+                            );
+                        }
+                    }
+                }
+                unsafe { DisconnectNamedPipe(pipe) };
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
+}
+
+fn send_clip_pipe(req: &ClipPipeRequest) -> Option<ClipPipeResponse> {
+    let pipe_w = to_wide(CLIPBOARD_PIPE_NAME);
+    let handle = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let wire = encode_line(req).ok()?;
+    let mut written = 0u32;
+    let ok_w = unsafe {
+        WriteFile(
+            handle,
+            wire.as_ptr(),
+            wire.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut out = None;
+    if ok_w != 0 {
+        let mut buf = vec![0u8; 65536];
+        let mut read_n = 0u32;
+        let ok_r = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read_n,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_r != 0 && read_n > 0 {
+            let s = String::from_utf8_lossy(&buf[..read_n as usize]);
+            out = decode_line::<ClipPipeResponse>(&s).ok();
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    out
+}
+
+/// Lightweight local notification pipe server (`\\.\pipe\obuntu-win-notify`) run inside
+/// `--supervisor`, replacing `WpnService` / `WpnUserService` / Action Center toasts with
+/// zero cloud push telemetry.
+fn spawn_notify_pipe_server() {
+    std::thread::spawn(|| {
+        let mut queue = NotifyQueue::default();
+        let pipe_w = to_wide(NOTIFY_PIPE_NAME);
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                4,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+            return;
+        }
+        loop {
+            let ok_conn = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+            let connected = ok_conn != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if connected {
+                let mut buf = [0u8; 4096];
+                let mut read_n = 0u32;
+                let ok_r = unsafe {
+                    ReadFile(
+                        pipe,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read_n,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok_r != 0 && read_n > 0 {
+                    let line = String::from_utf8_lossy(&buf[..read_n as usize]);
+                    if let Ok(msg) = decode_line::<NotifyMessage>(&line) {
+                        let osd_line = msg.format_osd_line();
+                        if queue.push(msg) {
+                            spawn_osd_message(&osd_line);
+                        }
+                    }
+                    let ack = b"{\"ok\":true}\n";
+                    let mut written = 0u32;
+                    unsafe {
+                        WriteFile(
+                            pipe,
+                            ack.as_ptr(),
+                            ack.len() as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                }
+                unsafe { DisconnectNamedPipe(pipe) };
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
+}
 
 pub fn enable_dpi_awareness() {
     unsafe {
@@ -1309,7 +1551,42 @@ unsafe extern "system" fn topbar_wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_CLIPBOARDUPDATE_MSG => {
+            let txt = read_clipboard_text();
+            if !txt.is_empty() {
+                if let Ok(mut ring) = clip_ring().lock() {
+                    ring.push(&txt, now_unix());
+                }
+            }
+            0
+        }
+        WM_DEVICECHANGE_MSG => {
+            if (wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE) && lparam != 0 {
+                let hdr = &*(lparam as *const DevBroadcastHdr);
+                if hdr.dbch_devicetype == DBT_DEVTYP_VOLUME
+                    && hdr.dbch_size as usize >= std::mem::size_of::<DevBroadcastVolume>()
+                {
+                    let vol = &*(lparam as *const DevBroadcastVolume);
+                    let drives = decode_unitmask_drives(vol.dbcv_unitmask);
+                    if !drives.is_empty() {
+                        let list = drives
+                            .iter()
+                            .map(|d| format!("{d}:"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let verb = if wparam == DBT_DEVICEARRIVAL {
+                            "mounted"
+                        } else {
+                            "removed"
+                        };
+                        spawn_osd_message(&format!("Volume {list} {verb}"));
+                    }
+                }
+            }
+            1
+        }
         WM_DESTROY => {
+            RemoveClipboardFormatListener(hwnd);
             KillTimer(hwnd, TIMER_REFRESH);
             unregister_appbar(hwnd);
             let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
@@ -1411,8 +1688,16 @@ pub fn run_topbar() -> Result<(), String> {
     refresh_bar_state();
     force_topmost_visible(hwnd, 0, 0, screen_w, bar_h);
     unsafe {
+        AddClipboardFormatListener(hwnd);
         SetTimer(hwnd, TIMER_REFRESH, 1000, None);
     }
+    let init_clip = read_clipboard_text();
+    if !init_clip.is_empty() {
+        if let Ok(mut ring) = clip_ring().lock() {
+            ring.push(&init_clip, now_unix());
+        }
+    }
+    spawn_clipboard_pipe_server();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -2010,6 +2295,9 @@ pub fn run_supervisor() -> Result<(), String> {
         let _ = Command::new("explorer.exe").spawn();
         return Err(format!("{} missing; fell back to explorer.exe", wm_exe.display()));
     }
+
+    // Start the local notification pipe listener (replaces WpnService / Action Center)
+    spawn_notify_pipe_server();
 
     // Start the native Wallpaper surface (hyprpaper twin), Top Bar, and Bottom Dock (monitored & auto-restarted)
     let mut wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
@@ -3132,9 +3420,8 @@ pub fn run_perf_overlay() -> Result<(), String> {
 
 struct ClipState {
     theme: Theme,
-    raw: String,
-    redacted: String,
-    secret_count: usize,
+    entries: Vec<ClipboardEntry>,
+    selected: usize,
     status: String,
 }
 
@@ -3158,20 +3445,46 @@ unsafe extern "system" fn clip_wnd_proc(
                 if let Ok(mut st) = lock.lock() {
                     match vk {
                         0x1B => close = true,
+                        0x26 => st.selected = st.selected.saturating_sub(1),
+                        0x28 => {
+                            if st.selected + 1 < st.entries.len() {
+                                st.selected += 1;
+                            }
+                        }
+                        0x0D => {
+                            // Enter -> copy selected RAM-ring entry back to clipboard
+                            if let Some(entry) = st.entries.get(st.selected) {
+                                copy_text_to_clipboard(&entry.text);
+                                st.status = "Copied selected item to clipboard".into();
+                                close = true;
+                            }
+                        }
                         0x52 => {
-                            // R -> redact clipboard in-place
-                            copy_text_to_clipboard(&st.redacted);
-                            st.raw = st.redacted.clone();
-                            st.secret_count = 0;
-                            st.status = "Clipboard redacted in RAM".into();
+                            // R -> redact secrets in selected entry and put redacted text on clipboard
+                            let sel_idx = st.selected;
+                            if let Some(entry) = st.entries.get_mut(sel_idx) {
+                                let (redacted, _) = redact_secrets(&entry.text);
+                                copy_text_to_clipboard(&redacted);
+                                entry.text = redacted.clone();
+                                entry.redacted_preview = redacted
+                                    .replace(['\r', '\n'], " ")
+                                    .chars()
+                                    .take(160)
+                                    .collect();
+                                entry.secret_count = 0;
+                                let _ = send_clip_pipe(&ClipPipeRequest::Redact {
+                                    index: sel_idx,
+                                });
+                                st.status = "Redacted secrets in RAM & clipboard".into();
+                            }
                         }
                         0x57 => {
-                            // W -> wipe clipboard
+                            // W -> wipe OS clipboard + entire RAM ring
                             wipe_clipboard();
-                            st.raw.clear();
-                            st.redacted.clear();
-                            st.secret_count = 0;
-                            st.status = "Clipboard wiped".into();
+                            let _ = send_clip_pipe(&ClipPipeRequest::Wipe);
+                            st.entries.clear();
+                            st.selected = 0;
+                            st.status = "Clipboard & RAM ring wiped".into();
                         }
                         _ => {}
                     }
@@ -3187,51 +3500,84 @@ unsafe extern "system" fn clip_wnd_proc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT { left: 0, top: 0, right: 560, bottom: 240 };
+            let mut rc = RECT { left: 0, top: 0, right: 620, bottom: 380 };
             GetClientRect(hwnd, &mut rc);
             if let Some(lock) = CLIP_STATE.get() {
                 if let Ok(st) = lock.lock() {
                     let c = &st.theme.colors;
                     let bg = CreateSolidBrush(hex_to_colorref(&c.bg));
                     let surf = CreateSolidBrush(hex_to_colorref(&c.surface));
+                    let acc = CreateSolidBrush(hex_to_colorref(&c.accent));
                     FillRect(hdc, &rc, bg);
                     SetBkMode(hdc, TRANSPARENT as i32);
                     let f_hdr = make_font(14, true);
                     let f_txt = make_font(13, false);
 
+                    let total_secrets: usize = st.entries.iter().map(|e| e.secret_count).sum();
                     SelectObject(hdc, f_hdr as _);
-                    SetTextColor(hdc, hex_to_colorref(if st.secret_count > 0 { &c.red } else { &c.accent2 }));
-                    let hdr = if st.secret_count > 0 {
-                        format!("Obuntu Clipboard (RAM-only) — {} secret(s) detected!", st.secret_count)
+                    SetTextColor(hdc, hex_to_colorref(if total_secrets > 0 { &c.red } else { &c.accent2 }));
+                    let hdr = if total_secrets > 0 {
+                        format!(
+                            "Obuntu Clipboard ({} RAM-only items, Cloud OFF) — {} secret(s) detected!",
+                            st.entries.len(),
+                            total_secrets
+                        )
                     } else {
-                        "Obuntu Clipboard (RAM-only, Cloud Sync OFF)".into()
+                        format!(
+                            "Obuntu Clipboard ({} RAM-only items, Cloud Sync OFF)",
+                            st.entries.len()
+                        )
                     };
-                    let mut hrc = RECT { left: 14, top: 12, right: rc.right - 14, bottom: 36 };
+                    let mut hrc = RECT { left: 14, top: 10, right: rc.right - 14, bottom: 34 };
                     let hw = to_wide(&hdr);
                     DrawTextW(hdc, hw.as_ptr(), -1, &mut hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-                    let box_rc = RECT { left: 14, top: 44, right: rc.right - 14, bottom: rc.bottom - 44 };
-                    FillRect(hdc, &box_rc, surf);
                     SelectObject(hdc, f_txt as _);
-                    SetTextColor(hdc, hex_to_colorref(&c.fg));
-                    let preview: String = if st.redacted.is_empty() {
-                        "(clipboard is empty or holds image data)".into()
+                    if st.entries.is_empty() {
+                        let box_rc = RECT { left: 14, top: 44, right: rc.right - 14, bottom: rc.bottom - 44 };
+                        FillRect(hdc, &box_rc, surf);
+                        SetTextColor(hdc, hex_to_colorref(&c.muted));
+                        let mut prc = RECT { left: box_rc.left + 10, top: box_rc.top + 10, right: box_rc.right - 10, bottom: box_rc.bottom - 10 };
+                        let pw = to_wide("(RAM clipboard ring is empty or holds image data)");
+                        DrawTextW(hdc, pw.as_ptr(), -1, &mut prc, DT_LEFT | DT_NOPREFIX);
                     } else {
-                        st.redacted.chars().take(180).collect()
-                    };
-                    let mut prc = RECT { left: box_rc.left + 10, top: box_rc.top + 10, right: box_rc.right - 10, bottom: box_rc.bottom - 10 };
-                    let pw = to_wide(&preview);
-                    DrawTextW(hdc, pw.as_ptr(), -1, &mut prc, DT_LEFT | DT_NOPREFIX);
+                        let mut y = 42;
+                        for (idx, entry) in st.entries.iter().take(10).enumerate() {
+                            let rrc = RECT { left: 14, top: y, right: rc.right - 14, bottom: y + 28 };
+                            let sel = idx == st.selected;
+                            FillRect(hdc, &rrc, if sel { acc } else { surf });
+                            SetTextColor(
+                                hdc,
+                                hex_to_colorref(if sel {
+                                    on_color(&c.accent)
+                                } else if entry.secret_count > 0 {
+                                    &c.red
+                                } else {
+                                    &c.fg
+                                }),
+                            );
+                            let label = if entry.secret_count > 0 {
+                                format!("[!{} secret] {}", entry.secret_count, entry.redacted_preview)
+                            } else {
+                                entry.redacted_preview.clone()
+                            };
+                            let mut trc = RECT { left: rrc.left + 8, top: rrc.top, right: rrc.right - 8, bottom: rrc.bottom };
+                            let lw = to_wide(&label);
+                            DrawTextW(hdc, lw.as_ptr(), -1, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                            y += 30;
+                        }
+                    }
 
                     SetTextColor(hdc, hex_to_colorref(&c.muted));
-                    let mut frc = RECT { left: 14, top: rc.bottom - 30, right: rc.right - 14, bottom: rc.bottom - 8 };
-                    let fw = to_wide(&format!("{}  |  R: Redact Secrets · W: Wipe · Esc: Close", st.status));
+                    let mut frc = RECT { left: 14, top: rc.bottom - 28, right: rc.right - 14, bottom: rc.bottom - 6 };
+                    let fw = to_wide(&format!("{}  |  Enter: Copy · R: Redact · W: Wipe Ring · Esc: Close", st.status));
                     DrawTextW(hdc, fw.as_ptr(), -1, &mut frc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     DeleteObject(f_hdr as _);
                     DeleteObject(f_txt as _);
                     DeleteObject(bg as _);
                     DeleteObject(surf as _);
+                    DeleteObject(acc as _);
                 }
             }
             EndPaint(hwnd, &ps);
@@ -3248,16 +3594,24 @@ unsafe extern "system" fn clip_wnd_proc(
 pub fn run_clipboard_overlay() -> Result<(), String> {
     let cur_dir = default_state_root().join("current");
     let theme = load_active_theme(Some(&cur_dir));
-    let raw = read_clipboard_text();
-    let (redacted, count) = redact_secrets(&raw);
+    let mut entries = send_clip_pipe(&ClipPipeRequest::List)
+        .map(|r| r.entries)
+        .unwrap_or_default();
+    if entries.is_empty() {
+        let raw = read_clipboard_text();
+        if !raw.is_empty() {
+            let mut local = ClipboardRing::new(1);
+            local.push(&raw, now_unix());
+            entries = local.items().to_vec();
+        }
+    }
     let _ = CLIP_STATE.set(Mutex::new(ClipState {
         theme: theme.clone(),
-        raw,
-        redacted,
-        secret_count: count,
-        status: "Ready".into(),
+        entries,
+        selected: 0,
+        status: "RAM-only history".into(),
     }));
-    run_centered_popup("ObuntuClipClass", "Obuntu Clipboard", 560, 240, clip_wnd_proc, &theme)
+    run_centered_popup("ObuntuClipClass", "Obuntu Clipboard", 620, 380, clip_wnd_proc, &theme)
 }
 
 // ============================================================================

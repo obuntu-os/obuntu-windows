@@ -30,6 +30,8 @@ USAGE:
   obuntu-win search <query> [--drive C] [--root <dir>] [--rebuild] [--limit N] [--json]
   obuntu-win procs [--top N] [--group-svchost] [--json]
   obuntu-win print on|off|status [--dry-run]
+  obuntu-win notify <title> [body] [--urgency normal|warn|critical]
+  obuntu-win security-status [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -414,6 +416,63 @@ fn main() {
             #[cfg(not(windows))]
             {
                 println!("[linux] print {sub} (on-demand Print Spooler toggle) runs on Windows");
+            }
+        }
+        "notify" => {
+            let urgency_str = flag_val(&args, "--urgency").unwrap_or_else(|| "normal".into());
+            let urgency = obuntu_win_core::subsystems::NotifyUrgency::parse(&urgency_str);
+            let mut pos = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--urgency" => i += 2,
+                    "--json" | "--dry-run" => i += 1,
+                    other => {
+                        pos.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            let title = pos.first().copied().unwrap_or("Obuntu");
+            let body = if pos.len() > 1 {
+                pos[1..].join(" ")
+            } else {
+                String::new()
+            };
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_ops::send_local_notification(title, &body, urgency) {
+                    eprintln!("notify error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] notify ({urgency:?}): {title} — {body}");
+            }
+        }
+        "security-status" => {
+            #[cfg(windows)]
+            {
+                let sec = win_ops::collect_security_summary();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&sec).unwrap_or_default());
+                } else {
+                    println!("=== Obuntu Security Center Status ({}) ===", sec.overall_status);
+                    println!("  Defender Service:     {}", if sec.defender_service_ok { "ON" } else { "CHECK" });
+                    println!("  Firewall Service:     {}", if sec.firewall_service_ok { "ON" } else { "CHECK" });
+                    println!("  UAC (EnableLUA):      {}", if sec.uac_enabled { "ON" } else { "OFF" });
+                    println!("  Windows Update:       {}", if sec.windows_update_ok { "INTACT" } else { "CHECK" });
+                    println!("  Update Reboot Needed: {} ({})", sec.update_reboot_pending, sec.update_reboot_reason);
+                    println!("  Secure Boot:          {:?}", sec.secure_boot_enabled);
+                    println!("  Telemetry Minimised:  {}", sec.telemetry_minimised);
+                    println!("  Windows Recall Off:   {}", sec.recall_disabled);
+                    println!("  Explorer-Free Mode:   {}", sec.explorer_free);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] security-status queries live Windows Defender/Firewall/UAC/Update status on Windows");
             }
         }
         "harden" => {
