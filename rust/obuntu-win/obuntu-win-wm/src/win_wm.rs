@@ -67,15 +67,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_MESSAGE,
-    KBDLLHOOKSTRUCT, MSG, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    SetWindowsHookExW, ShowWindowAsync, SystemParametersInfoW, TranslateMessage,
+    UnhookWindowsHookEx, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, SM_CYSCREEN, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN,
+    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const DWMWA_CAPTION_COLOR_VAL: u32 = 35;
@@ -92,8 +92,10 @@ const VK_NONAME_DUMMY: u16 = 0xFC;
 
 // Lock-free atomics accessed exclusively inside the sub-10us WH_KEYBOARD_LL hook
 static HOOK_UI_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static LWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
+static LWIN_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
 static SUPER_COMBO_FIRED: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_VK: AtomicU32 = AtomicU32::new(0);
 
@@ -142,6 +144,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed) {
                     SUPER_COMBO_FIRED.store(false, Ordering::Relaxed);
                 }
+                LWIN_DOWN_TIME.store(info.time, Ordering::Relaxed);
                 if vk == VK_LWIN {
                     LWIN_DOWN.store(true, Ordering::Relaxed);
                 } else {
@@ -155,19 +158,45 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 if !LWIN_DOWN.load(Ordering::Relaxed)
                     && !RWIN_DOWN.load(Ordering::Relaxed)
-                    && SUPER_COMBO_FIRED.swap(false, Ordering::Relaxed)
                 {
-                    suppress_start_menu_tap();
+                    SWALLOWED_VK.store(0, Ordering::Relaxed);
+                    if SUPER_COMBO_FIRED.swap(false, Ordering::Relaxed) {
+                        suppress_start_menu_tap();
+                    }
                 }
             }
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
-        let super_held = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
+        let mut super_held = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
         if is_down && super_held {
+            // Auto-heal stuck Win modifier if key-up happened on Lock Screen / UAC Secure Desktop
+            if !key_down_async(VK_LWIN as u16)
+                && !key_down_async(VK_RWIN as u16)
+                && info.time.wrapping_sub(LWIN_DOWN_TIME.load(Ordering::Relaxed)) > 200
+            {
+                LWIN_DOWN.store(false, Ordering::Relaxed);
+                RWIN_DOWN.store(false, Ordering::Relaxed);
+                SUPER_COMBO_FIRED.store(false, Ordering::Relaxed);
+                SWALLOWED_VK.store(0, Ordering::Relaxed);
+                super_held = false;
+            }
+        }
+        if is_down && super_held {
+            // Suppress key auto-repeat while a swallowed combo key is held down
+            if SWALLOWED_VK.load(Ordering::Relaxed) == vk {
+                return 1;
+            }
             let shift = key_down_async(VK_SHIFT);
             let ctrl = key_down_async(VK_CONTROL);
             let alt = key_down_async(VK_MENU);
+            // Bare Win+L triggers Windows Lock Screen on another desktop — clear tracked Win state
+            if vk == b'L' as u32 && !shift && !ctrl && !alt {
+                LWIN_DOWN.store(false, Ordering::Relaxed);
+                RWIN_DOWN.store(false, Ordering::Relaxed);
+                SUPER_COMBO_FIRED.store(false, Ordering::Relaxed);
+                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+            }
             if let Some(hk) = match_super_hotkey(vk, shift, ctrl, alt) {
                 SUPER_COMBO_FIRED.store(true, Ordering::Relaxed);
                 SWALLOWED_VK.store(vk, Ordering::Relaxed);
@@ -359,11 +388,11 @@ fn set_window_cloaked(hwnd: HWND, cloak: bool) {
             &val as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
-        // Also hide/show as fallback on VMs without hardware DWM composition
+        // Non-blocking hide/show so elevated or busy external windows NEVER stall the WM thread
         if cloak {
-            ShowWindow(hwnd, SW_HIDE);
+            ShowWindowAsync(hwnd, SW_HIDE);
         } else {
-            ShowWindow(hwnd, SW_SHOW);
+            ShowWindowAsync(hwnd, SW_SHOW);
         }
     }
 }
@@ -429,7 +458,12 @@ fn set_window_borderless(hwnd: HWND, strip: bool) {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_ASYNCWINDOWPOS,
             );
         }
     }
@@ -520,7 +554,7 @@ fn execute_layout_plan(plan: LayoutPlan) {
             for &(id, raw_rect) in &plan.placements {
                 let hwnd = id_to_hwnd(id);
                 if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindowAsync(hwnd, SW_RESTORE);
                 }
                 let rect = adjust_for_dwm_frame(hwnd, raw_rect);
                 if !hdwp.is_null() {
@@ -532,7 +566,7 @@ fn execute_layout_plan(plan: LayoutPlan) {
                         rect.y,
                         rect.width,
                         rect.height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
                 if hdwp.is_null() {
@@ -543,7 +577,7 @@ fn execute_layout_plan(plan: LayoutPlan) {
                         rect.y,
                         rect.width,
                         rect.height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
             }
@@ -968,186 +1002,146 @@ unsafe extern "system" fn win_event_cb(
     }
 }
 
-fn handle_hotkey(hotkey_id: i32) {
-    match hotkey_id {
-        HK_TERM => {
-            launch_terminal();
-            return;
-        }
-        HK_FILES => {
-            launch_files();
-            return;
-        }
-        HK_PALETTE => {
-            launch_palette();
-            return;
-        }
+fn dispatch_external_hotkey(hotkey_id: i32) -> bool {
+    let is_external = matches!(
+        hotkey_id,
+        HK_TERM
+            | HK_FILES
+            | HK_PALETTE
+            | HK_LAUNCHER_APPS
+            | HK_PERF
+            | HK_MONITOR
+            | HK_CLIPBOARD
+            | HK_CLIPBOARD_REDACT
+            | HK_CLIPBOARD_WIPE
+            | HK_SWITCHER
+            | HK_EXPOSE
+            | HK_DESKTOP_MENU
+            | HK_CAPTURE
+            | HK_PRINT_REGION
+            | HK_PRINT_FULL
+            | HK_PRINT_WINDOW
+            | HK_NOTES
+            | HK_CHEATSHEET
+            | HK_POWER
+            | HK_LOCK_SCREEN
+            | HK_BROWSER
+            | HK_BROWSER_PRIVATE
+            | HK_AI_ASK
+            | HK_AI_HUB
+            | HK_AI_PANEL
+            | HK_PANEL_AUDIO
+            | HK_PANEL_BLUETOOTH
+            | HK_PANEL_NETWORK
+            | HK_PANEL_DISPLAY
+            | HK_PANEL_POWER
+            | HK_PANEL_THEMES
+            | HK_SETUP_HUB
+            | HK_SECURITY_CENTER
+            | HK_WALLPAPER_NEXT
+            | HK_THEME_CYCLE
+            | HK_NIGHTLIGHT_TOGGLE
+            | HK_BAR_TOGGLE
+            | HK_RESTART_BAR
+            | HK_NOTIFY_CENTER
+            | HK_NOTIFY_DND
+            | HK_UPDATES
+            | HK_AI_STOP
+    ) || (HK_DOCK_SLOT_BASE + 1..=HK_DOCK_SLOT_BASE + 9).contains(&hotkey_id);
+    if !is_external {
+        return false;
+    }
+    // Execute IPC/process launches off the WM UI thread so hotkeys & tiling never stall
+    std::thread::spawn(move || match hotkey_id {
+        HK_TERM => launch_terminal(),
+        HK_FILES => launch_files(),
+        HK_PALETTE => launch_palette(),
         HK_LAUNCHER_APPS => {
             if !try_qs_ipc("launcher", "open", &["apps"]) {
                 launch_palette();
             }
-            return;
         }
         HK_PERF => {
             if !try_qs_ipc("panel", "toggle", &["perf"]) {
                 launch_shell_overlay("--perf");
             }
-            return;
         }
-        HK_MONITOR => {
-            launch_monitor();
-            return;
-        }
+        HK_MONITOR => launch_monitor(),
         HK_CLIPBOARD => {
             if !try_qs_ipc("clipboard", "toggle", &[]) {
                 launch_shell_overlay("--clipboard");
             }
-            return;
         }
-        HK_CLIPBOARD_REDACT => {
-            spawn_obuntu_linux_cmd("obuntu-clipboard", &["redact"]);
-            return;
-        }
-        HK_CLIPBOARD_WIPE => {
-            spawn_obuntu_linux_cmd("obuntu-clipboard", &["wipe"]);
-            return;
-        }
-        HK_SWITCHER => {
-            launch_shell_overlay("--switcher");
-            return;
-        }
+        HK_CLIPBOARD_REDACT => spawn_obuntu_linux_cmd("obuntu-clipboard", &["redact"]),
+        HK_CLIPBOARD_WIPE => spawn_obuntu_linux_cmd("obuntu-clipboard", &["wipe"]),
+        HK_SWITCHER => launch_shell_overlay("--switcher"),
         HK_EXPOSE => {
             if !try_qs_ipc("expose", "toggle", &[]) {
                 launch_shell_overlay("--switcher");
             }
-            return;
         }
         HK_DESKTOP_MENU => {
             let _ = try_qs_ipc("shell", "desktopMenu", &[]);
-            return;
         }
-        HK_CAPTURE | HK_PRINT_REGION => {
-            launch_capture_snip();
-            return;
-        }
-        HK_PRINT_FULL => {
-            launch_capture_full();
-            return;
-        }
-        HK_PRINT_WINDOW => {
-            launch_capture_window();
-            return;
-        }
-        HK_NOTES => {
-            launch_shell_overlay("--notes");
-            return;
-        }
+        HK_CAPTURE | HK_PRINT_REGION => launch_capture_snip(),
+        HK_PRINT_FULL => launch_capture_full(),
+        HK_PRINT_WINDOW => launch_capture_window(),
+        HK_NOTES => launch_shell_overlay("--notes"),
         HK_CHEATSHEET => {
             if !try_qs_ipc("shortcuts", "toggle", &[]) {
                 launch_shell_overlay("--cheatsheet");
             }
-            return;
         }
         HK_POWER => {
             if !try_qs_ipc("panel", "toggle", &["session"]) {
                 launch_shell_overlay("--power");
             }
-            return;
         }
-        HK_LOCK_SCREEN => {
-            unsafe { LockWorkStation() };
-            return;
-        }
-        HK_BROWSER => {
-            launch_browser_mode(false);
-            return;
-        }
-        HK_BROWSER_PRIVATE => {
-            launch_browser_mode(true);
-            return;
-        }
-        HK_AI_ASK => {
-            spawn_obuntu_linux_cmd("obuntu-ai", &["overlay"]);
-            return;
-        }
-        HK_AI_HUB => {
+        HK_LOCK_SCREEN => unsafe {
+            LockWorkStation();
+        },
+        HK_BROWSER => launch_browser_mode(false),
+        HK_BROWSER_PRIVATE => launch_browser_mode(true),
+        HK_AI_ASK => spawn_obuntu_linux_cmd("obuntu-ai", &["overlay"]),
+        HK_AI_HUB | HK_AI_PANEL => {
             if !try_qs_ipc("aihub", "toggle", &["providers"]) {
                 launch_shell_overlay("--ai");
             }
-            return;
-        }
-        HK_AI_PANEL => {
-            if !try_qs_ipc("aihub", "toggle", &["providers"]) {
-                launch_shell_overlay("--ai");
-            }
-            return;
         }
         HK_PANEL_AUDIO => {
             let _ = try_qs_ipc("panel", "toggle", &["audio"]);
-            return;
         }
         HK_PANEL_BLUETOOTH => {
             let _ = try_qs_ipc("panel", "toggle", &["bluetooth"]);
-            return;
         }
         HK_PANEL_NETWORK => {
             let _ = try_qs_ipc("panel", "toggle", &["network"]);
-            return;
         }
         HK_PANEL_DISPLAY => {
             let _ = try_qs_ipc("panel", "toggle", &["display"]);
-            return;
         }
         HK_PANEL_POWER => {
             let _ = try_qs_ipc("panel", "toggle", &["power"]);
-            return;
         }
         HK_PANEL_THEMES => {
             let _ = try_qs_ipc("appearance", "open", &["theme"]);
-            return;
         }
         HK_SETUP_HUB => {
             if !try_qs_ipc("appearance", "open", &["theme"]) {
                 launch_shell_overlay("--setup");
             }
-            return;
         }
-        HK_SECURITY_CENTER => {
-            spawn_obuntu_linux_cmd("obuntu-security", &["center", "open", "overview"]);
-            return;
-        }
-        HK_WALLPAPER_NEXT => {
-            spawn_obuntu_linux_cmd("obuntu-wallpaper", &["next"]);
-            return;
-        }
-        HK_THEME_CYCLE => {
-            spawn_obuntu_linux_cmd("obuntu-theme-set", &["--cycle"]);
-            return;
-        }
-        HK_NIGHTLIGHT_TOGGLE => {
-            spawn_obuntu_linux_cmd("obuntu-toggle", &["nightlight"]);
-            return;
-        }
-        HK_BAR_TOGGLE => {
-            spawn_obuntu_linux_cmd("obuntu-bar", &["toggle"]);
-            return;
-        }
-        HK_RESTART_BAR => {
-            spawn_obuntu_linux_cmd("obuntu-restart", &["bar"]);
-            return;
-        }
+        HK_SECURITY_CENTER => spawn_obuntu_linux_cmd("obuntu-security", &["center", "open", "overview"]),
+        HK_WALLPAPER_NEXT => spawn_obuntu_linux_cmd("obuntu-wallpaper", &["next"]),
+        HK_THEME_CYCLE => spawn_obuntu_linux_cmd("obuntu-theme-set", &["--cycle"]),
+        HK_NIGHTLIGHT_TOGGLE => spawn_obuntu_linux_cmd("obuntu-toggle", &["nightlight"]),
+        HK_BAR_TOGGLE => spawn_obuntu_linux_cmd("obuntu-bar", &["toggle"]),
+        HK_RESTART_BAR => spawn_obuntu_linux_cmd("obuntu-restart", &["bar"]),
         HK_NOTIFY_CENTER => {
             let _ = try_qs_ipc("notifications", "toggle", &[]);
-            return;
         }
-        HK_NOTIFY_DND => {
-            spawn_obuntu_linux_cmd("obuntu-notify-ctl", &["dnd", "toggle"]);
-            return;
-        }
-        HK_UPDATES => {
-            launch_shell_overlay("--updates");
-            return;
-        }
+        HK_NOTIFY_DND => spawn_obuntu_linux_cmd("obuntu-notify-ctl", &["dnd", "toggle"]),
+        HK_UPDATES => launch_shell_overlay("--updates"),
         HK_AI_STOP => {
             let exe = sibling_exe("obuntu-win.exe");
             if exe.is_file() {
@@ -1156,13 +1150,21 @@ fn handle_hotkey(hotkey_id: i32) {
                     .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
-            return;
         }
         id if (HK_DOCK_SLOT_BASE + 1..=HK_DOCK_SLOT_BASE + 9).contains(&id) => {
             let slot = (id - HK_DOCK_SLOT_BASE).to_string();
             let _ = try_qs_ipc("shell", "dockSlot", &[&slot]);
-            return;
         }
+        _ => {}
+    });
+    true
+}
+
+fn handle_hotkey(hotkey_id: i32) {
+    if dispatch_external_hotkey(hotkey_id) {
+        return;
+    }
+    match hotkey_id {
         HK_BORDERLESS => {
             let toggle: Option<(u64, bool)> = STATE.get().and_then(|l| l.lock().ok()).and_then(|mut rt| {
                 let fg = unsafe { GetForegroundWindow() };
@@ -1363,7 +1365,7 @@ fn handle_hotkey(hotkey_id: i32) {
                 r.y,
                 r.width,
                 r.height,
-                SWP_NOZORDER,
+                SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
             );
         }
     }
@@ -1375,61 +1377,71 @@ fn handle_hotkey(hotkey_id: i32) {
     }
 }
 
+fn handle_pipe_client(pipe: HANDLE) {
+    let mut buf = [0u8; 4096];
+    let mut read_n = 0u32;
+    let ok = unsafe {
+        ReadFile(
+            pipe,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read_n,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && read_n > 0 {
+        let req = String::from_utf8_lossy(&buf[..read_n as usize]);
+        let resp = match decode_line::<WmCommand>(&req) {
+            Ok(cmd) => process_ipc_command(cmd),
+            Err(e) => WmResponse::Error { message: e },
+        };
+        if let Ok(line) = encode_line(&resp) {
+            let mut written = 0u32;
+            unsafe {
+                WriteFile(
+                    pipe,
+                    line.as_ptr(),
+                    line.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+                FlushFileBuffers(pipe);
+            }
+        }
+    }
+    unsafe {
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+    }
+}
+
 fn spawn_ipc_server() {
     std::thread::spawn(|| {
         let pipe_w = to_wide(WM_PIPE_NAME);
-        let pipe: HANDLE = unsafe {
-            CreateNamedPipeW(
-                pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                8,
-                8192,
-                8192,
-                0,
-                std::ptr::null(),
-            )
-        };
-        if pipe.is_null() || pipe == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return;
-        }
         loop {
+            let pipe: HANDLE = unsafe {
+                CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    255,
+                    8192,
+                    8192,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
             let ok_conn = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
             let connected = ok_conn != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
             if connected {
-                let mut buf = [0u8; 4096];
-                let mut read_n = 0u32;
-                let ok = unsafe {
-                    ReadFile(
-                        pipe,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut read_n,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok != 0 && read_n > 0 {
-                    let req = String::from_utf8_lossy(&buf[..read_n as usize]);
-                    let resp = match decode_line::<WmCommand>(&req) {
-                        Ok(cmd) => process_ipc_command(cmd),
-                        Err(e) => WmResponse::Error { message: e },
-                    };
-                    if let Ok(line) = encode_line(&resp) {
-                        let mut written = 0u32;
-                        unsafe {
-                            WriteFile(
-                                pipe,
-                                line.as_ptr(),
-                                line.len() as u32,
-                                &mut written,
-                                std::ptr::null_mut(),
-                            );
-                            FlushFileBuffers(pipe);
-                        }
-                    }
-                }
-                unsafe { DisconnectNamedPipe(pipe) };
+                let pipe_raw = pipe as usize;
+                std::thread::spawn(move || handle_pipe_client(pipe_raw as HANDLE));
             } else {
+                unsafe { CloseHandle(pipe) };
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
@@ -1632,7 +1644,7 @@ fn drain_pending_ipc_cmds() {
                             r.y,
                             r.width,
                             r.height,
-                            SWP_NOZORDER,
+                            SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
                         );
                     }
                 }
@@ -1841,10 +1853,25 @@ pub fn run() -> Result<(), String> {
 
     register_hotkeys(msg_hwnd);
     HOOK_UI_TID.store(ui_thread_id, Ordering::SeqCst);
-    let kb_hook: HHOOK = unsafe {
+    // Run WH_KEYBOARD_LL on its own dedicated message loop so keyboard latency stays <5us
+    // and Windows never unhooks it even if an external window takes time to tile.
+    std::thread::spawn(|| unsafe {
+        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
         let hmod = GetModuleHandleW(std::ptr::null());
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
-    };
+        let kb_hook: HHOOK =
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
+        if !kb_hook.is_null() {
+            let mut hmsg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut hmsg, std::ptr::null_mut(), 0, 0) > 0 {
+                if hmsg.message == WM_QUIT {
+                    break;
+                }
+                TranslateMessage(&hmsg);
+                DispatchMessageW(&hmsg);
+            }
+            UnhookWindowsHookEx(kb_hook);
+        }
+    });
     spawn_ipc_server();
 
     // Enumerate currently open top-level windows & apply initial tiling
@@ -1947,8 +1974,9 @@ pub fn run() -> Result<(), String> {
     }
 
     unsafe {
-        if !kb_hook.is_null() {
-            UnhookWindowsHookEx(kb_hook);
+        let htid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+        if htid != 0 {
+            PostThreadMessageW(htid, WM_QUIT, 0, 0);
         }
         if !hook1.is_null() {
             UnhookWinEvent(hook1);
