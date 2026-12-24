@@ -11,6 +11,8 @@ mod win_ops;
 #[cfg(windows)]
 mod win_phase4;
 #[cfg(windows)]
+mod win_phase5;
+#[cfg(windows)]
 mod win_sys;
 #[cfg(windows)]
 mod win_update;
@@ -48,6 +50,12 @@ USAGE:
   obuntu-win netstat [--listening] [--established] [--json]
   obuntu-win storage scan|clean|dupes [dir] [--min-mb N] [--dry-run] [--json]
   obuntu-win service list|start|stop|disable|demand <name> [--dry-run] [--json]
+  obuntu-win hw [--json]
+  obuntu-win devices list|usb|bluetooth|problem|eject <drive> [--json]
+  obuntu-win env list|get <K>|set <K> <V>|unset <K>|path-add <dir>|path-remove <dir> [--system] [--dry-run] [--json]
+  obuntu-win tasks list|bloat|disable <path>|enable <path> [--dry-run] [--json]
+  obuntu-win firewall status|rules [--inbound|--outbound] [--allow-only] [--json]
+  obuntu-win apps list [--bloat] [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -708,6 +716,84 @@ fn main() {
             #[cfg(not(windows))]
             {
                 println!("[linux] service (guarded services.msc replacement) runs on Windows");
+            }
+        }
+        "hw" => {
+            #[cfg(windows)]
+            {
+                win_phase5::hw_cli(as_json);
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux] hw (hardware/BIOS/GPU/SecureBoot profiler replacing msinfo32/dxdiag; SIMD={}) runs on Windows",
+                    obuntu_win_core::simd_ops::active_simd_tier()
+                );
+            }
+        }
+        "devices" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase5::devices_cli(&args, as_json) {
+                    eprintln!("devices error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] devices (PnP/USB/Bluetooth list & safe USB eject replacing devmgmt.msc/HotPlug.dll) runs on Windows");
+            }
+        }
+        "env" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase5::env_cli(&args, dry_run, as_json) {
+                    eprintln!("env error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] env (User/System env & deduplicated PATH manager replacing sysdm.cpl) runs on Windows");
+            }
+        }
+        "tasks" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase5::tasks_cli(&args, dry_run, as_json) {
+                    eprintln!("tasks error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] tasks (guarded Scheduled Task manager replacing taskschd.msc) runs on Windows");
+            }
+        }
+        "firewall" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase5::firewall_cli(&args, as_json) {
+                    eprintln!("firewall error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] firewall (read-only Windows Defender Firewall profile/rule viewer replacing wf.msc) runs on Windows");
+            }
+        }
+        "apps" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase5::apps_cli(&args, as_json) {
+                    eprintln!("apps error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] apps (direct Registry installed apps inventory replacing Settings > Apps) runs on Windows");
             }
         }
         "harden" => {

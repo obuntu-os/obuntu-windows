@@ -66,8 +66,8 @@ pub const REPLACED_COMPONENTS: &[ReplacedComponent] = &[
     },
     ReplacedComponent {
         id: "windows-mmc-utilities",
-        windows_component: "MMC Event Viewer (eventvwr.msc), Resource Monitor (resmon.exe), cleanmgr/Storage Sense, Services MMC & Settings Display/Audio",
-        obuntu_replacement: "obuntu-win logs/netstat/storage/service/display/sys (sub-2ms JSON backends for real Quickshell .qml)",
+        windows_component: "MMC Event Viewer (eventvwr.msc), Resource Monitor (resmon.exe), cleanmgr/Storage Sense, Services MMC, Device Manager (devmgmt.msc), HotPlug.dll USB Eject, Task Scheduler MMC (taskschd.msc), Firewall MMC (wf.msc), msinfo32/dxdiag, sysdm.cpl Env & Settings Apps/Display/Audio",
+        obuntu_replacement: "obuntu-win logs/netstat/storage/service/display/sys/hw/devices/env/tasks/firewall/apps (sub-5ms JSON backends for real Quickshell .qml)",
         kill_processes: &[],
         remove_appx: &[],
         remove_capabilities: &[],

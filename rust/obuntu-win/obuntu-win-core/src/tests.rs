@@ -988,6 +988,89 @@ fn phase4_startup_eventlog_gamma_netstat_and_dupe_finder_work() {
 }
 
 #[test]
+fn phase5_pnp_path_tasks_firewall_and_apps_parsers_work() {
+    use crate::win_phase5_core::{
+        classify_installed_app, is_protected_scheduled_task, merge_path_dedup,
+        parse_netsh_firewall_profiles, parse_netsh_firewall_rules, parse_pnputil_devices,
+        parse_schtasks_csv, remove_path_entry,
+    };
+
+    // 1. PnP device parser
+    let pnp_sample = r#"
+Instance ID:                USB\VID_046D&PID_C52B\6&1234
+Device Description:         USB Input Device
+Class Name:                 HIDClass
+Manufacturer Name:          Logitech
+Status:                     Started
+
+Instance ID:                PCI\VEN_8086&DEV_9999\3&0
+Device Description:         Broken Sensor
+Class Name:                 System
+Manufacturer Name:          Intel
+Status:                     Problem
+Problem Code:               0x0000001C (28)
+"#;
+    let devs = parse_pnputil_devices(pnp_sample);
+    assert_eq!(devs.len(), 2);
+    assert!(devs[0].problem_code.is_none());
+    assert!(devs[1].problem_code.as_deref().unwrap().contains("0x0000001C"));
+
+    // 2. Deduplicated Windows PATH helper
+    let p1 = merge_path_dedup(r"C:\Windows\System32;C:\Obuntu\bin\", r"c:\obuntu\bin");
+    assert_eq!(p1, r"C:\Windows\System32;C:\Obuntu\bin\");
+    let p2 = merge_path_dedup(&p1, r"C:\Tools");
+    assert_eq!(p2, r"C:\Windows\System32;C:\Obuntu\bin\;C:\Tools");
+    assert_eq!(remove_path_entry(&p2, r"c:\obuntu\bin"), r"C:\Windows\System32;C:\Tools");
+
+    // 3. Scheduled task security guards & CSV parser
+    assert!(is_protected_scheduled_task(r"\Microsoft\Windows\WindowsUpdate\Scheduled Start"));
+    assert!(is_protected_scheduled_task(r"\Microsoft\Windows\Windows Defender\Windows Defender Scheduled Scan"));
+    assert!(is_protected_scheduled_task(r"\Microsoft\Windows\Defrag\ScheduledDefrag"));
+    assert!(is_protected_scheduled_task(r"\ObuntuWinShellWatchdog"));
+    assert!(!is_protected_scheduled_task(r"\Microsoft\Windows\Maintenance\WinSAT"));
+
+    let csv = "\"\\Microsoft\\Windows\\WindowsUpdate\\Scheduled Start\",\"N/A\",\"Ready\"\n\"\\Microsoft\\Windows\\Maintenance\\WinSAT\",\"N/A\",\"Disabled\"\n";
+    let tasks = parse_schtasks_csv(csv);
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks[0].protected);
+    assert!(!tasks[1].protected);
+
+    // 4. Firewall profile & rule parsers
+    let fw_prof = r#"
+Domain Profile Settings:
+----------------------------------------------------------------------
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+
+Private Profile Settings:
+----------------------------------------------------------------------
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+"#;
+    let profs = parse_netsh_firewall_profiles(fw_prof);
+    assert_eq!(profs.len(), 2);
+    assert!(profs[0].enabled);
+    assert_eq!(profs[0].inbound_policy, "BlockInbound");
+
+    let fw_rules = r#"
+Rule Name:                            Tailscale
+Enabled:                              Yes
+Direction:                            In
+Protocol:                             UDP
+LocalPort:                            41641
+Action:                               Allow
+"#;
+    let rules = parse_netsh_firewall_rules(fw_rules);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].local_port, "41641");
+    assert!(rules[0].enabled);
+
+    // 5. Installed apps classifier
+    assert_eq!(classify_installed_app("Microsoft Edge WebView2 Runtime", "Microsoft"), (true, false));
+    assert_eq!(classify_installed_app("HP JumpStarts", "HP Inc."), (false, true));
+}
+
+#[test]
 fn rebootless_patching_hotpatch_pfro_running_apps_and_ceplus_sla() {
     use crate::updates::{
         classify_pfro_entries, classify_running_app_strategy, evaluate_ceplus_sla,

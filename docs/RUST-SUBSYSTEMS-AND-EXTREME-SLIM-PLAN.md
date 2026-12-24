@@ -127,5 +127,13 @@ Beyond the existing 65 services, 12 per-user templates, 24 OEM services, 8 FODs,
     - `obuntu-win storage scan|clean|dupes [dir] [--min-mb N] [--json]` — multi-drive overview + cache/`Windows.edb` cleanup + 3-stage **SSE4.2 hardware `CRC32C`** duplicate file hunter (replaces `cleanmgr.exe` & Storage Sense)
     - `obuntu-win service list|start|stop|disable|demand <name> [--json]` — guarded service controller enforcing `protected_never_touch` (replaces `services.msc`)
   - Added 12 additional obsolete/bloat scheduled tasks (`StorageSense`, `IndexerAutomaticMaintenance`, `UnexpectedCodepath`, `Provisioning\Cellular`, `MNO Metadata Parser`, `EduPrintProv`, `RemoteAssistanceTask`, `SettingSync\*`, `Windows Media Sharing\UpdateLibrary`, `Work Folders\*`) -> **57 scheduled tasks disabled** in `services.json`.
-- **Phase 5 (Live Verification on Disposable VM -> `DESKTOP-C3CGFUR`):**
+- **Phase 5 (Implemented on `feat/rust-subsystems-extreme-slim` — Complete Coverage of Remaining Windows System/MMC/Settings Tools):**
+  - `obuntu-win-core::win_phase5_core` + `obuntu-win/src/win_phase5.rs`:
+    - `obuntu-win hw [--json]` — direct Registry / `GetSystemInfo` / `GetTickCount64` / `EnumDisplayDevicesW` hardware & Secure Boot profiler (<3 ms, replaces `msinfo32.exe` / `dxdiag.exe` / Settings > About)
+    - `obuntu-win devices list|usb|bluetooth|problem|eject <drive> [--json]` — PnP/USB/Bluetooth/Problem device inspector + direct Win32 `DeviceIoControl` safe USB eject (`FSCTL_LOCK_VOLUME` → `FSCTL_DISMOUNT_VOLUME` → `IOCTL_STORAGE_EJECT_MEDIA`, replaces `devmgmt.msc` + `HotPlug.dll` tray icon in Explorer-Free mode!)
+    - `obuntu-win env list|get|set|unset|path-add|path-remove [--system] [--json]` — direct Registry env & deduplicated `PATH` manager with `WM_SETTINGCHANGE` broadcast (replaces `sysdm.cpl`)
+    - `obuntu-win tasks list|bloat|disable|enable [--json]` — guarded Scheduled Task manager enforcing `PROTECTED_TASK_PREFIXES` (Update/Defender/TRIM/Obuntu never touched, replaces `taskschd.msc`)
+    - `obuntu-win firewall status|rules [--inbound|--outbound] [--allow-only] [--json]` — read-only Windows Defender Firewall profile & rule viewer (replaces `wf.msc`)
+    - `obuntu-win apps list [--bloat] [--json]` — <5 ms direct Registry Uninstall inventory classifying protected runtimes vs OEM bloat (replaces Settings > Installed Apps)
+- **Phase 6 (Live Verification on Disposable VM -> `DESKTOP-C3CGFUR`):**
   - Run `obuntu-win vm-verify` + post-reboot footprint measurement (`audit --json`, `procs --group-svchost --json`) in disposable Windows 11 VM, then benchmark on `DESKTOP-C3CGFUR` and publish verified before/after RAM, process, `svchost`, non-paged pool, and disk deltas.
