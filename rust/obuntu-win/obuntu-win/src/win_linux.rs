@@ -589,8 +589,7 @@ pub fn purge_wsl(dry_run: bool) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     for svc in ["WSLService", "LxssManager"] {
-        let _ = Command::new("sc.exe").args(["stop", svc]).creation_flags(CREATE_NO_WINDOW).output();
-        let _ = Command::new("sc.exe").args(["config", svc, "start= disabled"]).creation_flags(CREATE_NO_WINDOW).output();
+        let _ = crate::win_ops::set_service_start_mode(svc, "disabled", true);
     }
     let ps = "Get-AppxPackage -AllUsers -Name 'MicrosoftCorporationII.WindowsSubsystemForLinux' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \
               Get-AppxPackage -Name 'MicrosoftCorporationII.WindowsSubsystemForLinux' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; \

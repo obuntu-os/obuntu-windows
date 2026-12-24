@@ -22,9 +22,9 @@ fn print_help() {
 USAGE:
   obuntu-win audit [--json]
   obuntu-win debloat [--profile minimal|workstation|enterprise] [--keep-xbox] [--keep-onedrive] [--dry-run]
-  obuntu-win slim [--compact-os] [--winsxs] [--no-hiberfil] [--no-capabilities] [--dry-run] [--json]
+  obuntu-win slim [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--dry-run] [--json]
   obuntu-win harden [--dry-run]
-  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
+  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
   obuntu-win apt update|search [q]|list|install <pkg|file.deb>|remove <pkg>
   obuntu-win linux status|install-shims|remove-shims|purge-wsl|cmd <name> [--dry-run] [--json]
@@ -194,6 +194,15 @@ fn main() {
             let winsxs = has_flag(&args, "--winsxs");
             let no_hiberfil = has_flag(&args, "--no-hiberfil");
             let no_caps = has_flag(&args, "--no-capabilities");
+            let cap_pagefile_mb = if has_flag(&args, "--cap-pagefile") {
+                Some(
+                    flag_val(&args, "--cap-pagefile")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(8192),
+                )
+            } else {
+                None
+            };
             #[cfg(windows)]
             {
                 let opts = win_ops::SlimOptions {
@@ -201,6 +210,7 @@ fn main() {
                     winsxs_cleanup: winsxs,
                     compact_os,
                     disable_hiberfil: no_hiberfil,
+                    cap_pagefile_mb,
                     ..win_ops::SlimOptions::default()
                 };
                 match win_ops::run_extreme_slim(opts, dry_run) {
@@ -231,6 +241,9 @@ fn main() {
                                 "  C: Free Disk:   {:.2} GB -> {:.2} GB (delta {:+.2} GB)",
                                 r.before.c_free_gb, r.after.c_free_gb, r.delta.disk_freed_gb
                             );
+                            if let Some(pf) = r.pagefile_capped_mb {
+                                println!("  Pagefile Cap:   C:\\pagefile.sys capped to max {pf} MB (takes effect on reboot)");
+                            }
                             println!("  Rollback:       obuntu-win snapshot restore latest");
                         }
                     }
@@ -244,7 +257,7 @@ fn main() {
             {
                 let svcs = ServicesManifest::embedded().unwrap();
                 println!(
-                    "[linux-dry-run] slim: {} deep services, {} per-user, {} OEM, {} caps (compact_os={compact_os}, winsxs={winsxs}, no_hiberfil={no_hiberfil}, no_caps={no_caps})",
+                    "[linux-dry-run] slim: {} deep services, {} per-user, {} OEM, {} caps (compact_os={compact_os}, winsxs={winsxs}, no_hiberfil={no_hiberfil}, cap_pagefile={cap_pagefile_mb:?}, no_caps={no_caps})",
                     svcs.tunable_services(profile, keep_xbox, true).len(),
                     svcs.safe_per_user_services().len(),
                     svcs.safe_oem_services().len(),
@@ -666,6 +679,7 @@ fn main() {
                 let do_compact_os = has_flag(&args, "--compact-os");
                 let do_winsxs = has_flag(&args, "--winsxs");
                 let do_no_hiberfil = has_flag(&args, "--no-hiberfil");
+                let do_cap_pagefile = if has_flag(&args, "--cap-pagefile") { Some(8192) } else { None };
                 let _ = win_ops::run_debloat(profile, keep_xbox, _keep_onedrive, dry_run);
                 let _ = win_ops::run_purge_replaced(true, dry_run);
                 let _ = win_ai::purge_windows_builtin_ai(dry_run);
@@ -675,6 +689,7 @@ fn main() {
                         winsxs_cleanup: do_winsxs,
                         compact_os: do_compact_os,
                         disable_hiberfil: do_no_hiberfil,
+                        cap_pagefile_mb: do_cap_pagefile,
                         ..win_ops::SlimOptions::default()
                     },
                     dry_run,

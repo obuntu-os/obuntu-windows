@@ -16,7 +16,7 @@ use obuntu_win_core::browsers::resolve_preferred_browser;
 use obuntu_win_core::ipc::{WmCommand, WmResponse};
 use obuntu_win_core::manifests::BloatAppxManifest;
 use obuntu_win_core::plugins::{
-    default_plugins_dir, discover_plugins, parse_plugin_stdout, scaffold_portable_plugin,
+    default_plugins_dir, discover_all_plugins, parse_plugin_stdout, scaffold_portable_plugin,
     set_plugin_enabled, DiscoveredPlugin, PluginOutput,
 };
 use obuntu_win_core::redact::redact_secrets;
@@ -174,13 +174,14 @@ pub fn purge_windows_builtin_ai(dry_run: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    // 1. Kill running Windows AI host processes
+    // 1. Kill running Windows AI host processes & disable WSAIFabricSvc
     for proc_name in WINDOWS_AI_PROCESSES {
         let _ = Command::new("taskkill.exe")
             .args(["/F", "/IM", &format!("{proc_name}.exe")])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
+    let _ = crate::win_ops::set_service_start_mode("WSAIFabricSvc", "disabled", true);
 
     // 2. Apply all 22 HKCU + HKLM Windows AI disable policies
     let mut applied = 0usize;
@@ -960,7 +961,7 @@ fn handle_mcp_tool_call(name: &str, args: &Value, allow_computer_tools: bool) ->
             .unwrap_or_default())
         }
         "obuntu_plugins_list" => {
-            let plugins = discover_plugins(&default_plugins_dir());
+            let plugins = discover_all_plugins();
             Ok(serde_json::to_string_pretty(&plugins).unwrap_or_default())
         }
         "obuntu_diagnose" => {
@@ -1222,13 +1223,13 @@ pub fn plugin_cli(args: &[String], as_json: bool) -> Result<(), String> {
             Ok(())
         }
         "list" => {
-            let plugins = discover_plugins(&dir);
+            let plugins = discover_all_plugins();
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&plugins).unwrap_or_else(|_| "[]".into()));
             } else if plugins.is_empty() {
                 println!("No plugins installed in {} (run `obuntu-win plugin new <name>` to create one).", dir.display());
             } else {
-                println!("=== Obuntu Portable Top Bar Plugins ({}) ===", dir.display());
+                println!("=== Obuntu Portable Top Bar Plugins ({}) ===", plugins.len());
                 for p in &plugins {
                     let st = if p.enabled { "ENABLED " } else { "DISABLED" };
                     println!(
@@ -1265,7 +1266,7 @@ pub fn plugin_cli(args: &[String], as_json: bool) -> Result<(), String> {
         }
         "test" => {
             let id = args.get(2).ok_or("usage: obuntu-win plugin test <id>")?;
-            let plugins = discover_plugins(&dir);
+            let plugins = discover_all_plugins();
             let p = plugins
                 .iter()
                 .find(|x| x.manifest.id == *id)

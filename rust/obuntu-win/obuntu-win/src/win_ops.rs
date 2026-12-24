@@ -271,13 +271,18 @@ pub fn reg_query_sz(path: &str, name: &str) -> Option<String> {
 }
 
 fn process_working_set_bytes(pid: u32) -> u64 {
-    let h = unsafe {
+    let mut h = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
             0,
             pid,
         )
     };
+    if h.is_null() {
+        // Kernel pseudo-processes like "Memory Compression" reject PROCESS_VM_READ
+        // but succeed with PROCESS_QUERY_LIMITED_INFORMATION alone.
+        h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    }
     if h.is_null() {
         return 0;
     }
@@ -290,6 +295,47 @@ fn process_working_set_bytes(pid: u32) -> u64 {
     };
     unsafe { CloseHandle(h) };
     bytes
+}
+
+/// Reliably sets a Windows service startup mode (`"disabled"` or `"demand"`) and optionally stops it.
+/// Fixes the classic Win32 `sc.exe` argv quoting pitfall (`"start="` and mode MUST be separate args),
+/// clears auto-restart recovery actions, and writes `HKLM\SYSTEM\CurrentControlSet\Services\<name>\Start`
+/// directly via Win32 Registry API as a fallback. Always refuses protected security/update/core services.
+pub fn set_service_start_mode(name: &str, mode: &str, stop_now: bool) -> bool {
+    if let Ok(svcs) = ServicesManifest::embedded() {
+        if svcs.is_protected(name) {
+            eprintln!("[security-guard] REFUSED protected service '{name}'");
+            return false;
+        }
+    }
+    let sc_mode = if mode.eq_ignore_ascii_case("disabled") {
+        "disabled"
+    } else {
+        "demand"
+    };
+    let reg_start: u32 = if sc_mode == "disabled" { 4 } else { 3 };
+
+    if stop_now {
+        let _ = Command::new("sc.exe").args(["stop", name]).output();
+    }
+    let sc_ok = Command::new("sc.exe")
+        .args(["config", name, "start=", sc_mode])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if sc_mode == "disabled" {
+        let _ = Command::new("sc.exe")
+            .args(["failure", name, "reset=", "0", "actions=", ""])
+            .output();
+    }
+    // Only write registry Start if the service key already exists (avoid creating ghost service keys)
+    let svc_key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}");
+    let reg_ok = if reg_query_dword(&svc_key, "Start").is_some() {
+        reg_set_dword(&svc_key, "Start", reg_start).is_ok()
+    } else {
+        false
+    };
+    sc_ok || reg_ok
 }
 
 pub fn collect_footprint() -> SystemFootprint {
@@ -691,7 +737,9 @@ pub fn restore_snapshot(target: &str, dry_run: bool) -> Result<(), String> {
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                "Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue | Out-Null",
+                "Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue | Out-Null; \
+                 $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue; \
+                 if ($cs -and -not $cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{AutomaticManagedPagefile=$true} -ErrorAction SilentlyContinue }",
             ])
             .output();
     }
@@ -827,12 +875,7 @@ pub fn run_debloat(profile: Profile, keep_xbox: bool, keep_onedrive: bool, dry_r
         if dry_run {
             println!("[dry-run] sc config {} start= {} (stop={})", svc.name, sc_mode, svc.stop_now);
         } else {
-            if svc.stop_now {
-                let _ = Command::new("sc.exe").args(["stop", &svc.name]).output();
-            }
-            let _ = Command::new("sc.exe")
-                .args(["config", &svc.name, &format!("start= {sc_mode}")])
-                .output();
+            let _ = set_service_start_mode(&svc.name, sc_mode, svc.stop_now);
         }
     }
 
@@ -1066,6 +1109,7 @@ pub struct SlimOptions {
     pub winsxs_cleanup: bool,
     pub compact_os: bool,
     pub disable_hiberfil: bool,
+    pub cap_pagefile_mb: Option<u32>,
     pub create_snapshot: bool,
 }
 
@@ -1081,6 +1125,7 @@ impl Default for SlimOptions {
             winsxs_cleanup: false,
             compact_os: false,
             disable_hiberfil: false,
+            cap_pagefile_mb: None,
             create_snapshot: true,
         }
     }
@@ -1099,6 +1144,7 @@ pub struct SlimReport {
     pub winsxs_ran: bool,
     pub compact_os_ran: bool,
     pub hiberfil_disabled: bool,
+    pub pagefile_capped_mb: Option<u32>,
     pub trimmed_processes: usize,
     pub before: SystemFootprint,
     pub after: SystemFootprint,
@@ -1201,12 +1247,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 } else {
                     "demand"
                 };
-                if s.stop_now {
-                    let _ = Command::new("sc.exe").args(["stop", &s.name]).output();
-                }
-                let _ = Command::new("sc.exe")
-                    .args(["config", &s.name, &format!("start= {sc_mode}")])
-                    .output();
+                let _ = set_service_start_mode(&s.name, sc_mode, s.stop_now);
             }
 
             // Disable per-user template services (Start=4) + stop/disable live `<name>_<luid>` instances
@@ -1215,11 +1256,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 if svcs.is_protected(name) {
                     continue;
                 }
-                let _ = reg_set_dword(
-                    &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"),
-                    "Start",
-                    4,
-                );
+                let _ = set_service_start_mode(name, "disabled", true);
                 per_user_lit.push(format!("'{name}'"));
             }
             if !per_user_lit.is_empty() {
@@ -1230,7 +1267,8 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                          Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue; \
                          Set-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $_.Name) -Name Start -Value 4 -ErrorAction SilentlyContinue; \
                        }}; \
-                     }}",
+                     }}; \
+                     Get-ScheduledTask -TaskPath '\\SoftLanding\\*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null",
                     per_user_lit.join(",")
                 );
                 let _ = Command::new("powershell.exe")
@@ -1243,10 +1281,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 if svcs.is_protected(oem) {
                     continue;
                 }
-                let _ = Command::new("sc.exe").args(["stop", oem]).output();
-                let _ = Command::new("sc.exe")
-                    .args(["config", oem, "start= disabled"])
-                    .output();
+                let _ = set_service_start_mode(oem, "disabled", true);
             }
             println!(
                 "[slim] Slimmed {} non-security services, {} per-user templates, and {} OEM telemetry services.",
@@ -1257,10 +1292,10 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 4. Visual Effects, DWM transparency/thumbnail overhead, and NTFS LastAccess reduction
+    // 4. Visual Effects, DWM transparency/thumbnail overhead, Memory Management & NTFS LastAccess
     if opts.strip_visual_ntfs {
         if dry_run {
-            println!("[dry-run] [slim] Would strip DWM animations/transparency/AeroPeek (preserving ClearType fonts) + fsutil disablelastaccess 1");
+            println!("[dry-run] [slim] Would strip DWM animations/transparency/AeroPeek (preserving ClearType fonts), tune Memory Management & fsutil disablelastaccess 1");
         } else {
             let _ = reg_set_dword(
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects",
@@ -1280,17 +1315,39 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "AlwaysHibernateThumbnails",
                 0,
             );
+            let mm_key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+            let _ = reg_set_dword(mm_key, "LargeSystemCache", 0);
+            let _ = reg_set_dword(mm_key, "DisablePagingExecutive", 0);
+            let _ = reg_set_dword(mm_key, "ClearPageFileAtShutdown", 0);
             let _ = Command::new("fsutil.exe")
                 .args(["behavior", "set", "disablelastaccess", "1"])
                 .output();
             let _ = Command::new("fsutil.exe")
                 .args(["behavior", "set", "memoryusage", "2"])
                 .output();
-            println!("[slim] Stripped DWM transparency/animation overhead & disabled NTFS LastAccess writes.");
+            println!("[slim] Stripped DWM transparency/animation overhead, tuned Memory Management & disabled NTFS LastAccess writes.");
         }
     }
 
-    // 5. Remove verified unused Windows Optional Capabilities (FODs)
+    // 5. Microsoft-supported WinSxS superseded component cleanup BEFORE capability removal
+    //    (avoids 0x800f0806 pending servicing transaction lock; keeps Windows Update 100% intact)
+    let mut winsxs_ran = false;
+    if opts.winsxs_cleanup {
+        if dry_run {
+            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup");
+            winsxs_ran = true;
+        } else {
+            println!("[slim] Running DISM StartComponentCleanup (safe WinSxS servicing cleanup)...");
+            winsxs_ran = run_bounded_cmd(
+                "dism.exe",
+                &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+                360,
+            );
+            println!("[slim] DISM StartComponentCleanup finished (ok={winsxs_ran}).");
+        }
+    }
+
+    // 6. Remove verified unused Windows Optional Capabilities (FODs)
     let cap_count = svcs.safe_capabilities_remove.len();
     if opts.remove_capabilities && cap_count > 0 {
         if dry_run {
@@ -1317,7 +1374,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 6. Deep safe disk cache & temp sweep (unlocked files > 1h old)
+    // 7. Deep safe disk cache & temp sweep (unlocked files > 1h old)
     let (caches_files_removed, caches_mb_reclaimed) = if opts.clean_caches {
         let (f, mb) = clean_disk_caches_with_age(3600, dry_run);
         println!(
@@ -1329,23 +1386,6 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         (0, 0)
     };
 
-    // 7. Microsoft-supported WinSxS superseded component cleanup (keeps Windows Update 100% intact)
-    let mut winsxs_ran = false;
-    if opts.winsxs_cleanup {
-        if dry_run {
-            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup");
-            winsxs_ran = true;
-        } else {
-            println!("[slim] Running DISM StartComponentCleanup (safe WinSxS servicing cleanup)...");
-            winsxs_ran = run_bounded_cmd(
-                "dism.exe",
-                &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
-                240,
-            );
-            println!("[slim] DISM StartComponentCleanup finished (ok={winsxs_ran}).");
-        }
-    }
-
     // 8. Official Microsoft CompactOS transparent Windows binary compression (saves 2-4 GB)
     let mut compact_os_ran = false;
     if opts.compact_os {
@@ -1353,9 +1393,22 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             println!("[dry-run] [slim] Would enable official Microsoft CompactOS (compact.exe /CompactOS:always)");
             compact_os_ran = true;
         } else {
-            println!("[slim] Enabling official Microsoft CompactOS (transparently compressing C:\\Windows)...");
-            compact_os_ran = run_bounded_cmd("compact.exe", &["/CompactOS:always"], 300);
-            println!("[slim] CompactOS finished (ok={compact_os_ran}).");
+            let already_compact = Command::new("compact.exe")
+                .args(["/CompactOS:query"])
+                .output()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                    s.contains("in the compact state") && !s.contains("not in the compact state")
+                })
+                .unwrap_or(false);
+            if already_compact {
+                compact_os_ran = true;
+                println!("[slim] Microsoft CompactOS is already active.");
+            } else {
+                println!("[slim] Enabling official Microsoft CompactOS (transparently compressing C:\\Windows)...");
+                compact_os_ran = run_bounded_cmd("compact.exe", &["/CompactOS:always"], 900);
+                println!("[slim] CompactOS finished (ok={compact_os_ran}).");
+            }
         }
     }
 
@@ -1375,9 +1428,42 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 10. Kill waste processes + EmptyWorkingSet RAM trim
+    // 10. Optional runaway pagefile cap (e.g., 2048..8192 MB instead of 30 GB auto-bloat; takes effect on reboot)
+    let mut pagefile_capped_mb = None;
+    if let Some(max_mb) = opts.cap_pagefile_mb {
+        let init_mb = (max_mb / 4).clamp(1024, 2048);
+        let clamped_max = max_mb.max(init_mb);
+        if dry_run {
+            println!("[dry-run] [slim] Would cap C:\\pagefile.sys to {init_mb}..{clamped_max} MB (reclaims excess SSD space on reboot)");
+            pagefile_capped_mb = Some(clamped_max);
+        } else {
+            let ps = format!(
+                "$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; \
+                 if ($cs.AutomaticManagedPagefile) {{ Set-CimInstance -InputObject $cs -Property @{{AutomaticManagedPagefile=$false}} -ErrorAction Stop }}; \
+                 $pf = Get-CimInstance Win32_PageFileSetting -Filter \"Name='C:\\\\pagefile.sys'\" -ErrorAction SilentlyContinue; \
+                 if ($pf) {{ Set-CimInstance -InputObject $pf -Property @{{InitialSize={init_mb}; MaximumSize={clamped_max}}} -ErrorAction Stop }} \
+                 else {{ New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name='C:\\pagefile.sys'; InitialSize={init_mb}; MaximumSize={clamped_max}}} -ErrorAction Stop | Out-Null }}"
+            );
+            let ok = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                pagefile_capped_mb = Some(clamped_max);
+                println!("[slim] Capped C:\\pagefile.sys to {init_mb}..{clamped_max} MB (takes full effect on reboot).");
+            }
+        }
+    }
+
+    // 11. Kill waste processes + careful working-set trim (skip global EmptyWorkingSet if
+    //     Memory Compression is still active pre-reboot, so we don't inflate Memory Compression!)
     let _ = kill_ram_waste_processes(dry_run);
-    let trimmed_processes = trim_working_sets(dry_run);
+    let trimmed_processes = if before.mem_compression_mb == 0 {
+        trim_working_sets(dry_run)
+    } else {
+        0
+    };
     let after = collect_footprint();
     let delta = after.diff_since(&before);
 
@@ -1393,6 +1479,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         winsxs_ran,
         compact_os_ran,
         hiberfil_disabled,
+        pagefile_capped_mb,
         trimmed_processes,
         before,
         after,
@@ -1473,8 +1560,7 @@ pub fn run_purge_replaced(include_capabilities: bool, dry_run: bool) -> Result<(
             if dry_run {
                 println!("[dry-run] sc config {svc} start= disabled");
             } else {
-                let _ = Command::new("sc.exe").args(["stop", svc]).output();
-                let _ = Command::new("sc.exe").args(["config", svc, "start= disabled"]).output();
+                let _ = set_service_start_mode(svc, "disabled", true);
             }
         }
     }
@@ -1679,49 +1765,54 @@ pub fn purge_microsoft_edge(force: bool, dry_run: bool) -> Result<(), String> {
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_appx])
         .output();
 
-    // 3. Run Edge Win32 setup.exe --uninstall --system-level --force-uninstall (bounded by 25s timeout)
+    // 3. Clear Edge NoRemove guard & run Edge Win32 setup.exe --uninstall --system-level --force-uninstall
+    reg_delete_value(
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge",
+        "NoRemove",
+    );
+    reg_delete_value(
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\ClientState\{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}",
+        "experiment_control_labels",
+    );
     let edge_app_dir = PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application");
     if let Ok(rd) = std::fs::read_dir(&edge_app_dir) {
         for entry in rd.flatten() {
             let setup = entry.path().join("Installer").join("setup.exe");
             if setup.is_file() {
-                if let Ok(mut child) = Command::new(&setup)
-                    .args([
+                let _ = run_bounded_cmd(
+                    &setup.display().to_string(),
+                    &[
                         "--uninstall",
                         "--system-level",
                         "--verbose-logging",
                         "--force-uninstall",
-                    ])
-                    .spawn()
-                {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if std::time::Instant::now() < deadline => {
-                                std::thread::sleep(Duration::from_millis(250));
-                            }
-                            _ => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                break;
-                            }
-                        }
-                    }
-                }
+                    ],
+                    30,
+                );
             }
         }
     }
 
-    // 4. Disable EdgeUpdate services & scheduled tasks
+    // 4. Disable EdgeUpdate services & scheduled tasks (using fixed 2-arg sc.exe + registry)
     for svc in ["edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService"] {
-        let _ = Command::new("sc.exe").args(["stop", svc]).output();
-        let _ = Command::new("sc.exe").args(["config", svc, "start= disabled"]).output();
+        let _ = set_service_start_mode(svc, "disabled", true);
     }
     let ps_tasks = "Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdate*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null";
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_tasks])
         .output();
+
+    // 4b. Remove leftover Edge browser binaries (~2.3 GB) if setup.exe refused (NEVER touches EdgeWebView runtime!)
+    for leftover in [
+        r"C:\Program Files (x86)\Microsoft\Edge",
+        r"C:\Program Files (x86)\Microsoft\EdgeCore",
+        r"C:\Program Files (x86)\Microsoft\EdgeUpdate",
+    ] {
+        let p = Path::new(leftover);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
 
     // 5. Anti-reinstall & zero-background Edge policies (both HKCU and HKLM)
     let _ = reg_set_dword(r"HKLM\SOFTWARE\Microsoft\EdgeUpdate", "DoNotUpdateToEdgeWithChromium", 1);

@@ -66,11 +66,16 @@
     "CrossDeviceService",
     "Copilot",
     "HPAudioAnalytics",
-    "XtuService"
+    "XtuService",
+    "OneApp.IGCC.WinService",
+    "igfxCUIService",
+    "ss_conn_service",
+    "ss_conn_service2"
   ],
   "per_user_services_disable": [
     "CDPUserSvc",
     "OneSyncSvc",
+    "WpnUserService",
     "BcastDVRUserService",
     "CaptureService",
     "cbdhsvc",
@@ -91,7 +96,13 @@
     "HpTouchpointAnalyticsService",
     "HPPrintScanDoctorService",
     "Xtu3Service",
+    "XTU3SERVICE",
     "XtuService",
+    "igccservice",
+    "igfxCUIService2.0.0.0",
+    "WMIRegistrationService",
+    "ss_conn_service",
+    "ss_conn_service2",
     "jhi_service",
     "LMS",
     "DellClientManagementService",
@@ -496,6 +507,142 @@
       "stop_now": true,
       "category": "telemetry",
       "reason": "Telemetry hardware/app inventory collector"
+    },
+    {
+      "name": "WSAIFabricSvc",
+      "display": "Windows AI Components Host",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Windows 11 built-in AI components host replaced by opt-in local Obuntu AI"
+    },
+    {
+      "name": "DPS",
+      "display": "Diagnostic Policy Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Heavy background diagnostic host (~25-45 MB RAM) unnecessary on slim workstations"
+    },
+    {
+      "name": "WdiSystemHost",
+      "display": "Diagnostic System Host",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Diagnostic policy helper host"
+    },
+    {
+      "name": "WdiServiceHost",
+      "display": "Diagnostic Service Host",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Diagnostic policy helper host"
+    },
+    {
+      "name": "whesvc",
+      "display": "Windows Health and Optimized Experiences",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Microsoft telemetry/recommendations daemon (~13 MB RAM)"
+    },
+    {
+      "name": "WpnService",
+      "display": "Windows Push Notifications System Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Windows Action Center toast/push host unused in Explorer-Free Obuntu mode"
+    },
+    {
+      "name": "DsSvc",
+      "display": "Data Sharing Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "UWP app data-broker service"
+    },
+    {
+      "name": "QWAVE",
+      "display": "Quality Windows Audio Video Experience",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy home-streaming QoS daemon"
+    },
+    {
+      "name": "SSDPSRV",
+      "display": "SSDP Discovery",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand instead of continuous UPnP network discovery"
+    },
+    {
+      "name": "FDResPub",
+      "display": "Function Discovery Resource Publication",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand instead of broadcasting workstation on LAN"
+    },
+    {
+      "name": "fdPHost",
+      "display": "Function Discovery Provider Host",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand for LAN discovery"
+    },
+    {
+      "name": "NcdAutoSetup",
+      "display": "Network Connected Devices Auto-Setup",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand instead of idle LAN device polling"
+    },
+    {
+      "name": "DusmSvc",
+      "display": "Data Usage",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Background network data-usage metering daemon"
+    },
+    {
+      "name": "TapiSrv",
+      "display": "Telephony",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy modem/telephony API host"
+    },
+    {
+      "name": "SharedAccess",
+      "display": "Internet Connection Sharing (ICS)",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only when sharing internet connection"
+    },
+    {
+      "name": "ShellHWDetection",
+      "display": "Shell Hardware Detection",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Explorer AutoPlay prompt daemon unused in Explorer-Free mode"
+    },
+    {
+      "name": "Spooler",
+      "display": "Print Spooler",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand when printing; eliminates idle spoolsv.exe RAM and attack surface"
     }
   ],
   "scheduled_tasks_disable": [
