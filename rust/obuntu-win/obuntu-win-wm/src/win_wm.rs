@@ -29,7 +29,10 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -40,15 +43,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DispatchMessageW,
     EndDeferWindowPos, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongW, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, HWND_MESSAGE, MSG, SM_CYSCREEN,
-    SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY, WM_QUIT,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    RegisterClassW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, HWND_MESSAGE,
+    MSG, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    WM_HOTKEY, WM_QUIT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const DWMWA_CAPTION_COLOR_VAL: u32 = 35;
@@ -64,6 +67,7 @@ const HK_PALETTE: i32 = 3;
 const HK_CLOSE_W: i32 = 4;
 const HK_CLOSE_Q: i32 = 5;
 const HK_FLOAT: i32 = 6;
+const HK_FLOAT_V: i32 = 53;
 const HK_FULLSCREEN: i32 = 7;
 const HK_LAYOUT: i32 = 8;
 const HK_DESKTOP: i32 = 9;
@@ -149,6 +153,30 @@ fn get_window_class(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn get_window_process_name(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return String::new();
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+    if ok == 0 || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    std::path::Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -519,9 +547,11 @@ fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
         });
         if let Some(ids) = list {
             for &id in ids {
+                let h = id_to_hwnd(id);
                 windows.push(WindowInfo {
                     hwnd: id,
-                    title: get_window_title(id_to_hwnd(id)),
+                    title: get_window_title(h),
+                    process_name: get_window_process_name(h),
                     workspace: ws,
                     focused: id == focused_hwnd,
                     minimized: false,
@@ -530,10 +560,12 @@ fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
         }
     }
     for &id in &rt.minimized_ids {
-        if unsafe { IsWindow(id_to_hwnd(id)) != 0 } {
+        let h = id_to_hwnd(id);
+        if unsafe { IsWindow(h) != 0 } {
             windows.push(WindowInfo {
                 hwnd: id,
-                title: get_window_title(id_to_hwnd(id)),
+                title: get_window_title(h),
+                process_name: get_window_process_name(h),
                 workspace: rt.manager.active_workspace,
                 focused: false,
                 minimized: true,
@@ -720,7 +752,39 @@ unsafe extern "system" fn win_event_cb(
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             if rt.manager.find_window_workspace(id).is_some() {
-                changed = true;
+                if rt.manager.floating.contains(&id) {
+                    // User dragged or resized an already-floating window: preserve their exact geometry!
+                    changed = false;
+                } else {
+                    // Check if the user intentionally dragged/resized this tiled window smaller or moved it.
+                    // If so, promote it to floating at the exact size/position they dragged it to instead of snapping it back!
+                    let wa = get_work_area_for_cfg(&rt.user_cfg);
+                    let placements = rt.manager.solve_active(wa);
+                    if let Some((_, solved)) = placements.iter().find(|&&(wid, _)| wid == id) {
+                        let mut rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        if GetWindowRect(hwnd, &mut rc) != 0 {
+                            let actual_w = rc.right - rc.left;
+                            let actual_h = rc.bottom - rc.top;
+                            let dw = (actual_w - solved.width).abs();
+                            let dh = (actual_h - solved.height).abs();
+                            let dx = (rc.left - solved.x).abs();
+                            let dy = (rc.top - solved.y).abs();
+                            if dw > 24 || dh > 24 || dx > 40 || dy > 40 {
+                                rt.manager.floating.insert(id);
+                                changed = true; // Re-tile any remaining tiled windows cleanly while leaving `id` at its dragged rect
+                            } else {
+                                changed = true;
+                            }
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -859,7 +923,7 @@ fn handle_hotkey(hotkey_id: i32) {
                     }
                 }
             }
-            HK_FLOAT => {
+            HK_FLOAT | HK_FLOAT_V => {
                 if let Some(id) = focused_id {
                     let is_now_floating = rt.manager.toggle_floating(id);
                     if is_now_floating {
@@ -1140,6 +1204,45 @@ fn drain_pending_ipc_cmds() {
                     }
                 }
             }
+            WmCommand::ToggleFloating => {
+                let mut float_rect: Option<(u64, Rect)> = None;
+                if let Some(lock) = STATE.get() {
+                    if let Ok(mut rt) = lock.lock() {
+                        let fg = unsafe { GetForegroundWindow() };
+                        let target = if !fg.is_null()
+                            && rt.manager.find_window_workspace(hwnd_to_id(fg)).is_some()
+                        {
+                            Some(hwnd_to_id(fg))
+                        } else {
+                            rt.manager.focused
+                        };
+                        if let Some(id) = target {
+                            if rt.manager.toggle_floating(id) {
+                                let wa = get_work_area_for_cfg(&rt.user_cfg);
+                                let fw = (wa.width * 70 / 100).max(640);
+                                let fh = (wa.height * 72 / 100).max(420);
+                                let fx = wa.x + (wa.width - fw) / 2;
+                                let fy = wa.y + (wa.height - fh) / 2;
+                                float_rect = Some((id, Rect::new(fx, fy, fw, fh)));
+                            }
+                            need_apply = true;
+                        }
+                    }
+                }
+                if let Some((id, r)) = float_rect {
+                    unsafe {
+                        SetWindowPos(
+                            id_to_hwnd(id),
+                            std::ptr::null_mut(),
+                            r.x,
+                            r.y,
+                            r.width,
+                            r.height,
+                            SWP_NOZORDER,
+                        );
+                    }
+                }
+            }
             WmCommand::ReloadTheme { theme_id } => {
                 if let Some(lock) = STATE.get() {
                     if let Ok(mut rt) = lock.lock() {
@@ -1222,6 +1325,7 @@ fn register_hotkeys(hwnd: HWND) {
         (HK_CLOSE_W, alt, b'W' as u32),
         (HK_CLOSE_Q, alt, b'Q' as u32),
         (HK_FLOAT, alt, b'T' as u32),
+        (HK_FLOAT_V, alt, b'V' as u32),
         (HK_FULLSCREEN, alt, b'F' as u32),
         (HK_LAYOUT, alt_shift, b'L' as u32),
         (HK_DESKTOP, alt, b'D' as u32),
@@ -1443,11 +1547,11 @@ pub fn run() -> Result<(), String> {
             UnhookWinEvent(hook2);
         }
         for id in [
-            HK_TERM, HK_FILES, HK_PALETTE, HK_CLOSE_W, HK_CLOSE_Q, HK_FLOAT, HK_FULLSCREEN,
-            HK_LAYOUT, HK_DESKTOP, HK_RELOAD, HK_EXIT, HK_FOCUS_L, HK_FOCUS_R, HK_FOCUS_U,
-            HK_FOCUS_D, HK_FOCUS_AL, HK_FOCUS_AR, HK_FOCUS_AU, HK_FOCUS_AD, HK_SWAP_L, HK_SWAP_R,
-            HK_SWAP_U, HK_SWAP_D, HK_CAPTURE, HK_PRINT_REGION, HK_PRINT_FULL, HK_PRINT_WINDOW,
-            HK_MINIMIZE, HK_RESTORE_MIN, HK_UPDATES,
+            HK_TERM, HK_FILES, HK_PALETTE, HK_CLOSE_W, HK_CLOSE_Q, HK_FLOAT, HK_FLOAT_V,
+            HK_FULLSCREEN, HK_LAYOUT, HK_DESKTOP, HK_RELOAD, HK_EXIT, HK_FOCUS_L, HK_FOCUS_R,
+            HK_FOCUS_U, HK_FOCUS_D, HK_FOCUS_AL, HK_FOCUS_AR, HK_FOCUS_AU, HK_FOCUS_AD,
+            HK_SWAP_L, HK_SWAP_R, HK_SWAP_U, HK_SWAP_D, HK_CAPTURE, HK_PRINT_REGION,
+            HK_PRINT_FULL, HK_PRINT_WINDOW, HK_MINIMIZE, HK_RESTORE_MIN, HK_UPDATES,
         ] {
             UnregisterHotKey(msg_hwnd, id);
         }

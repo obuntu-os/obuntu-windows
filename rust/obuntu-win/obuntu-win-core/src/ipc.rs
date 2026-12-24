@@ -16,6 +16,8 @@ pub struct WorkspaceInfo {
 pub struct WindowInfo {
     pub hwnd: u64,
     pub title: String,
+    #[serde(default)]
+    pub process_name: String,
     pub workspace: u8,
     pub focused: bool,
     #[serde(default)]
@@ -42,6 +44,7 @@ pub enum WmCommand {
     FocusWorkspace { workspace: u8 },
     FocusWindow { hwnd: u64 },
     CycleLayout,
+    ToggleFloating,
     ReloadTheme { theme_id: String },
     ToggleShowDesktop,
     /// Zero-drop binary hot-swap reload: persists workspaces to `wm-hotreload.json` and exits with code 43.
