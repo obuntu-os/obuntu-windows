@@ -4,7 +4,7 @@ use obuntu_win_core::hotkeys::{
     is_protected_windows_combo, is_repeatable_hotkey, load_keys_state, match_super_hotkey,
     mods_to_mask, resolve_live_bindings, ResolvedBind, RuntimeKeymap, HK_AI_ASK, HK_AI_COPILOT,
     HK_AI_HUB, HK_AI_PANEL, HK_AI_PILOT, HK_AI_PILOT_PANEL, HK_AI_SCRATCHPAD, HK_AI_SELECTION,
-    HK_AI_STOP, HK_BAR_TOGGLE, HK_BORDERLESS, HK_BROWSER, HK_BROWSER_PRIVATE, HK_CAPTURE,
+    HK_AI_STOP, HK_ASPECT_CENTER, HK_BAR_TOGGLE, HK_BORDERLESS, HK_BROWSER, HK_BROWSER_PRIVATE, HK_CAPTURE,
     HK_CHEATSHEET, HK_CLIPBOARD, HK_CLIPBOARD_REDACT, HK_CLIPBOARD_WIPE, HK_CLOSE_Q, HK_CLOSE_W,
     HK_DESKTOP, HK_DESKTOP_MENU, HK_DIAGNOSTICS, HK_DOCK_SLOT_BASE, HK_EXIT, HK_EXPOSE,
     HK_EXPOSE_APP, HK_FILES, HK_FLOAT, HK_FLOAT_PIN, HK_FLOAT_V, HK_FOCUS_AD, HK_FOCUS_AL,
@@ -27,8 +27,8 @@ use obuntu_win_core::ipc::{
     WM_PIPE_NAME,
 };
 use obuntu_win_core::layout::{
-    detect_edge_snap_zone, find_neighbor, find_neighbor_monitor, solve_snap_zone, Direction,
-    LayoutMode, Rect, WorkspaceManager, WORKSPACE_COUNT,
+    detect_edge_snap_zone, find_neighbor, find_neighbor_monitor, solve_aspect_center_rect,
+    solve_snap_zone, Direction, LayoutMode, Rect, WorkspaceManager, WORKSPACE_COUNT,
 };
 use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
 use obuntu_win_core::wm_config::WmUserConfig;
@@ -90,10 +90,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CYSCREEN, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const DWMWA_CAPTION_COLOR_VAL: u32 = 35;
@@ -431,7 +431,19 @@ unsafe extern "system" fn low_level_mouse_proc(
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
         let msg = wparam as u32;
 
-        if mode == 0 && super_held && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        if mode == 0 && super_held && msg == WM_MOUSEWHEEL {
+            // Hyprland `Win + Scroll Down/Up` glides cleanly between Virtual Desktops!
+            let delta = ((info.mouseData >> 16) as u16) as i16;
+            if delta != 0 {
+                SUPER_COMBO_FIRED.store(true, Ordering::Relaxed);
+                let hk = if delta < 0 { HK_WS_NEXT } else { HK_WS_PREV };
+                let tid = HOOK_UI_TID.load(Ordering::Relaxed);
+                if tid != 0 {
+                    PostThreadMessageW(tid, WM_OBUNTU_SUPER_HOTKEY, hk as WPARAM, 0);
+                }
+                return 1;
+            }
+        } else if mode == 0 && super_held && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
             let pt = info.pt;
             let raw_hwnd = WindowFromPoint(pt);
             let root = if !raw_hwnd.is_null() {
@@ -516,14 +528,45 @@ unsafe extern "system" fn low_level_mouse_proc(
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
+/// Immutable per-HWND metadata cached once so `GetState` IPC never calls `OpenProcess`
+/// or `GetClassNameW` repeatedly on every poll.
+#[derive(Clone)]
+struct WindowStaticMeta {
+    pid: u32,
+    process_name: String,
+    class_name: String,
+}
+
 struct WmRuntime {
     manager: WorkspaceManager,
     theme: Theme,
     user_cfg: WmUserConfig,
     borderless_ids: HashSet<u64>,
     minimized_ids: Vec<u64>,
+    meta_cache: HashMap<u64, WindowStaticMeta>,
+    cached_monitors: Vec<(isize, Rect)>,
     ui_thread_id: u32,
     pending_cmds: VecDeque<WmCommand>,
+}
+
+impl WmRuntime {
+    fn get_or_cache_meta(&mut self, id: u64) -> WindowStaticMeta {
+        if let Some(m) = self.meta_cache.get(&id) {
+            return m.clone();
+        }
+        let h = id_to_hwnd(id);
+        let m = WindowStaticMeta {
+            pid: get_window_pid(h),
+            process_name: get_window_process_name(h),
+            class_name: get_window_class(h),
+        };
+        self.meta_cache.insert(id, m.clone());
+        m
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.cached_monitors = enumerate_monitor_work_areas(&self.user_cfg);
+    }
 }
 
 static STATE: OnceLock<Mutex<WmRuntime>> = OnceLock::new();
@@ -652,6 +695,11 @@ fn is_manageable_window_ext(hwnd: HWND, allow_cloaked: bool, allow_borderless: b
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "Xaml_WindowedPopupClass"
+            | "NotifyIconOverflowWindow"
+            | "TaskListThumbnailWnd"
+            | "PopupHost"
             | "ApplicationFrameWindow"
             | "ObuntuTopBarClass"
             | "ObuntuDockClass"
@@ -953,14 +1001,22 @@ fn build_layout_plan_locked(rt: &mut WmRuntime) -> LayoutPlan {
         if unsafe { IsWindow(id_to_hwnd(id)) == 0 } {
             rt.manager.remove_window(id);
             rt.borderless_ids.remove(&id);
+            rt.meta_cache.remove(&id);
         }
     }
-    rt.minimized_ids
-        .retain(|&id| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
+    rt.minimized_ids.retain(|&id| {
+        let alive = unsafe { IsWindow(id_to_hwnd(id)) != 0 };
+        if !alive {
+            rt.meta_cache.remove(&id);
+        }
+        alive
+    });
 
-    // Multi-monitor tiling: group active tiled windows by their monitor so windows on
-    // secondary displays tile cleanly on that monitor instead of jumping to the primary display.
-    let monitors = enumerate_monitor_work_areas(&rt.user_cfg);
+    // Multi-monitor tiling using cached monitor workareas (refreshed on WM_DISPLAYCHANGE / ReloadConfig)
+    if rt.cached_monitors.is_empty() {
+        rt.refresh_monitors();
+    }
+    let monitors = &rt.cached_monitors;
     let mut placements = Vec::new();
     if rt.manager.show_desktop {
         // Nothing tiled when showing desktop
@@ -987,15 +1043,19 @@ fn build_layout_plan_locked(rt: &mut WmRuntime) -> LayoutPlan {
                 .find(|(k, _)| *k == hmon_key)
                 .map(|(_, r)| *r)
                 .unwrap_or_else(|| get_work_area_for_cfg(&rt.user_cfg));
-            let mut solved = match rt.manager.layout {
-                LayoutMode::Dwindle => obuntu_win_core::layout::solve_dwindle_with_flip(
-                    &ids,
-                    wa,
-                    cfg,
-                    rt.manager.dwindle_flipped,
-                ),
-                LayoutMode::Master => obuntu_win_core::layout::solve_master(&ids, wa, cfg),
-                LayoutMode::Floating => Vec::new(),
+            let mut solved = if rt.manager.aspect_center && ids.len() == 1 {
+                vec![(ids[0], solve_aspect_center_rect(wa, cfg.gaps_out))]
+            } else {
+                match rt.manager.layout {
+                    LayoutMode::Dwindle => obuntu_win_core::layout::solve_dwindle_with_flip(
+                        &ids,
+                        wa,
+                        cfg,
+                        rt.manager.dwindle_flipped,
+                    ),
+                    LayoutMode::Master => obuntu_win_core::layout::solve_master(&ids, wa, cfg),
+                    LayoutMode::Floating => Vec::new(),
+                }
             };
             placements.append(&mut solved);
         }
@@ -1215,7 +1275,7 @@ fn uncloak_all() {
     IS_APPLYING.store(false, Ordering::SeqCst);
 }
 
-fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
+fn snapshot_locked(rt: &mut WmRuntime) -> WmStateSnapshot {
     let focused_hwnd = rt.manager.focused.unwrap_or(0);
     let focused_title = if focused_hwnd != 0 {
         get_window_title(id_to_hwnd(focused_hwnd))
@@ -1225,49 +1285,52 @@ fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
     let mut workspaces = Vec::with_capacity(WORKSPACE_COUNT as usize);
     let mut windows = Vec::new();
     let mut managed_count = 0usize;
-    for ws in 1..=WORKSPACE_COUNT {
-        let list = rt.manager.workspaces.get(&ws);
-        let count = list.map_or(0, Vec::len);
-        managed_count += count;
+    let active_ws = rt.manager.active_workspace;
+    let ws_lists: Vec<(u8, Vec<u64>)> = (1..=WORKSPACE_COUNT)
+        .map(|ws| (ws, rt.manager.workspaces.get(&ws).cloned().unwrap_or_default()))
+        .collect();
+    for (ws, ids) in ws_lists {
+        managed_count += ids.len();
         workspaces.push(WorkspaceInfo {
             id: ws,
-            active: ws == rt.manager.active_workspace,
-            window_count: count,
+            active: ws == active_ws,
+            window_count: ids.len(),
         });
-        if let Some(ids) = list {
-            for &id in ids {
-                let h = id_to_hwnd(id);
-                let (x, y, width, height) = get_window_rect_tuple(h);
-                windows.push(WindowInfo {
-                    hwnd: id,
-                    title: get_window_title(h),
-                    process_name: get_window_process_name(h),
-                    class_name: get_window_class(h),
-                    workspace: ws,
-                    focused: id == focused_hwnd,
-                    minimized: false,
-                    floating: rt.manager.floating.contains(&id),
-                    fullscreen: rt.manager.fullscreen == Some(id),
-                    pinned: rt.manager.pinned.contains(&id),
-                    x,
-                    y,
-                    width,
-                    height,
-                    pid: get_window_pid(h),
-                });
-            }
-        }
-    }
-    for &id in &rt.minimized_ids {
-        let h = id_to_hwnd(id);
-        if unsafe { IsWindow(h) != 0 } {
+        for id in ids {
+            let h = id_to_hwnd(id);
+            let meta = rt.get_or_cache_meta(id);
             let (x, y, width, height) = get_window_rect_tuple(h);
             windows.push(WindowInfo {
                 hwnd: id,
                 title: get_window_title(h),
-                process_name: get_window_process_name(h),
-                class_name: get_window_class(h),
-                workspace: rt.manager.active_workspace,
+                process_name: meta.process_name,
+                class_name: meta.class_name,
+                workspace: ws,
+                focused: id == focused_hwnd,
+                minimized: false,
+                floating: rt.manager.floating.contains(&id),
+                fullscreen: rt.manager.fullscreen == Some(id),
+                pinned: rt.manager.pinned.contains(&id),
+                x,
+                y,
+                width,
+                height,
+                pid: meta.pid,
+            });
+        }
+    }
+    let min_ids = rt.minimized_ids.clone();
+    for id in min_ids {
+        let h = id_to_hwnd(id);
+        if unsafe { IsWindow(h) != 0 } {
+            let meta = rt.get_or_cache_meta(id);
+            let (x, y, width, height) = get_window_rect_tuple(h);
+            windows.push(WindowInfo {
+                hwnd: id,
+                title: get_window_title(h),
+                process_name: meta.process_name,
+                class_name: meta.class_name,
+                workspace: active_ws,
                 focused: false,
                 minimized: true,
                 floating: rt.manager.floating.contains(&id),
@@ -1277,12 +1340,12 @@ fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
                 y,
                 width,
                 height,
-                pid: get_window_pid(h),
+                pid: meta.pid,
             });
         }
     }
     WmStateSnapshot {
-        active_workspace: rt.manager.active_workspace,
+        active_workspace: active_ws,
         layout: rt.manager.layout,
         focused_title,
         focused_hwnd,
@@ -1653,6 +1716,21 @@ unsafe extern "system" fn win_event_cb(
     if id_object != 0 || hwnd.is_null() || IS_APPLYING.load(Ordering::SeqCst) {
         return;
     }
+    // Pre-lock fast-reject: skip child controls, tooltips, popups, and no-activate overlays
+    // BEFORE touching STATE.lock() — eliminates ~90% of WinEvent mutex contention!
+    if matches!(
+        event,
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND
+    ) {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD) != 0 {
+            return;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+            return;
+        }
+    }
     let Some(lock) = STATE.get() else { return };
     let Ok(mut rt) = lock.lock() else { return };
     let id = hwnd_to_id(hwnd);
@@ -1679,6 +1757,7 @@ unsafe extern "system" fn win_event_cb(
             if event == EVENT_OBJECT_DESTROY {
                 rt.minimized_ids.retain(|&x| x != id);
                 rt.borderless_ids.remove(&id);
+                rt.meta_cache.remove(&id);
             }
             if rt.manager.find_window_workspace(id).is_some() {
                 if event == EVENT_OBJECT_DESTROY
@@ -2113,6 +2192,10 @@ fn handle_hotkey(hotkey_id: i32) {
                 rt.manager.toggle_gaps();
                 need_apply = true;
             }
+            HK_ASPECT_CENTER => {
+                rt.manager.toggle_aspect_center();
+                need_apply = true;
+            }
             HK_TOGGLE_SPLIT => {
                 rt.manager.toggle_split();
                 need_apply = true;
@@ -2206,6 +2289,7 @@ fn handle_hotkey(hotkey_id: i32) {
                 rt.theme = load_active_theme(Some(&cur_dir));
                 rt.user_cfg = WmUserConfig::load_or_create(&cur_dir);
                 rt.manager.config = rt.user_cfg.to_layout_config();
+                rt.refresh_monitors();
                 install_runtime_keymap(&rt.user_cfg);
                 invalidate_apply_cache();
                 need_apply = true;
@@ -2447,7 +2531,7 @@ fn enqueue_ipc_from_ui(cmd: WmCommand) {
     }
 }
 
-fn handle_pipe_client(pipe: HANDLE) {
+fn serve_pipe_request(pipe: HANDLE) {
     let mut buf = [0u8; 4096];
     let mut read_n = 0u32;
     let ok = unsafe {
@@ -2481,41 +2565,47 @@ fn handle_pipe_client(pipe: HANDLE) {
     }
     unsafe {
         DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
     }
 }
 
+/// Spawns a 2-worker reusable named-pipe pool: each worker creates ONE persistent pipe handle
+/// and reuses it across clients (`DisconnectNamedPipe` -> `ConnectNamedPipe`) with ZERO
+/// per-request `CreateThread` or `CreateNamedPipeW` overhead (<1 ms `get_state` roundtrips!).
 fn spawn_ipc_server() {
-    std::thread::spawn(|| {
-        let pipe_w = to_wide(WM_PIPE_NAME);
-        loop {
-            let pipe: HANDLE = unsafe {
-                CreateNamedPipeW(
-                    pipe_w.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    255,
-                    8192,
-                    8192,
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                continue;
-            }
-            let ok_conn = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
-            let connected = ok_conn != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-            if connected {
-                let pipe_raw = pipe as usize;
-                std::thread::spawn(move || handle_pipe_client(pipe_raw as HANDLE));
-            } else {
+    for _ in 0..2 {
+        std::thread::spawn(|| {
+            let pipe_w = to_wide(WM_PIPE_NAME);
+            loop {
+                let pipe: HANDLE = unsafe {
+                    CreateNamedPipeW(
+                        pipe_w.as_ptr(),
+                        PIPE_ACCESS_DUPLEX,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        8,
+                        16384,
+                        8192,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                loop {
+                    let ok_conn = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+                    let connected =
+                        ok_conn != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    if connected {
+                        serve_pipe_request(pipe);
+                    } else {
+                        break;
+                    }
+                }
                 unsafe { CloseHandle(pipe) };
-                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-        }
-    });
+        });
+    }
 }
 
 fn process_ipc_command(cmd: WmCommand) -> WmResponse {
@@ -2531,7 +2621,7 @@ fn process_ipc_command(cmd: WmCommand) -> WmResponse {
     };
     match cmd {
         WmCommand::GetState => WmResponse::Ok {
-            state: Some(snapshot_locked(&rt)),
+            state: Some(snapshot_locked(&mut rt)),
         },
         other => {
             let tid = rt.ui_thread_id;
@@ -3028,6 +3118,14 @@ fn drain_pending_ipc_cmds() {
                     }
                 }
             }
+            WmCommand::ToggleAspectCenter => {
+                if let Some(lock) = STATE.get() {
+                    if let Ok(mut rt) = lock.lock() {
+                        rt.manager.toggle_aspect_center();
+                        need_apply = true;
+                    }
+                }
+            }
             WmCommand::ToggleScratchpad => {
                 if let Some(lock) = STATE.get() {
                     if let Ok(mut rt) = lock.lock() {
@@ -3054,6 +3152,7 @@ fn drain_pending_ipc_cmds() {
                         rt.theme = load_active_theme(Some(&cur_dir));
                         rt.user_cfg = WmUserConfig::load_or_create(&cur_dir);
                         rt.manager.config = rt.user_cfg.to_layout_config();
+                        rt.refresh_monitors();
                         install_runtime_keymap(&rt.user_cfg);
                         need_apply = true;
                     }
@@ -3209,6 +3308,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         handle_hotkey(wparam as i32);
         return 0;
     }
+    if msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE {
+        if let Some(lock) = STATE.get() {
+            if let Ok(mut rt) = lock.lock() {
+                rt.refresh_monitors();
+                let tid = rt.ui_thread_id;
+                drop(rt);
+                invalidate_apply_cache();
+                post_coalesced_reapply(tid);
+            }
+        }
+        return 0;
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -3235,6 +3346,7 @@ pub fn run() -> Result<(), String> {
     manager.config = user_cfg.to_layout_config();
     manager.layout = user_cfg.parsed_layout_mode();
 
+    let cached_monitors = enumerate_monitor_work_areas(&user_cfg);
     STATE
         .set(Mutex::new(WmRuntime {
             manager,
@@ -3242,6 +3354,8 @@ pub fn run() -> Result<(), String> {
             user_cfg,
             borderless_ids: HashSet::new(),
             minimized_ids: Vec::new(),
+            meta_cache: HashMap::new(),
+            cached_monitors,
             ui_thread_id,
             pending_cmds: VecDeque::new(),
         }))

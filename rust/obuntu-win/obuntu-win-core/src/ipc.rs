@@ -92,6 +92,7 @@ pub enum WmCommand {
     ResizeActive { dx: i32, dy: i32 },
     ToggleSplit,
     ToggleGaps,
+    ToggleAspectCenter,
     ToggleScratchpad,
     SendToScratchpad { hwnd: Option<u64> },
     /// Temporarily pauses global hotkey interception while `ShortcutsPanel.qml` records new keys.

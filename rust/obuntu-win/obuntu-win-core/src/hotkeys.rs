@@ -168,6 +168,7 @@ pub const HK_MOVE_MON_L: i32 = 123;
 pub const HK_MOVE_MON_R: i32 = 124;
 pub const HK_MOVE_MON_U: i32 = 125;
 pub const HK_MOVE_MON_D: i32 = 126;
+pub const HK_ASPECT_CENTER: i32 = 127;
 
 pub const HK_WS_BASE: i32 = 100; // 101..110 (Desktops 1-10)
 pub const HK_MOVE_WS_BASE: i32 = 200; // 201..210 (Move to Desktop 1-10)
@@ -322,6 +323,8 @@ pub fn windows_key_label(key: &str) -> String {
         "next" => "PgDn".into(),
         "mouse:272" => "Left Drag".into(),
         "mouse:273" => "Right Drag".into(),
+        "mouse_down" => "Scroll Down".into(),
+        "mouse_up" => "Scroll Up".into(),
         other if other.len() == 1 => other.to_ascii_uppercase(),
         _ => key.trim().to_string(),
     }
@@ -532,7 +535,7 @@ fn def_bind(
     let modmask = parse_mods(mods);
     let mods_norm = mods_to_hypr_str(modmask);
     let vk = key_name_to_vk(key);
-    let mouse = key.starts_with("mouse:");
+    let mouse = key.starts_with("mouse:") || key.starts_with("mouse_");
     let repeatable = builtin_hk.map(is_repeatable_hotkey).unwrap_or(false);
     let ident = BindIdent {
         flags: if repeatable { "e".into() } else { String::new() },
@@ -616,6 +619,7 @@ pub fn default_windows_catalog() -> Vec<ResolvedBind> {
         def_bind("SUPER ALT", "E", "exec", "obuntu-expose app", "Windows", "Exposé windows of the active app", Some(HK_EXPOSE_APP)),
         def_bind("SUPER", "grave", "exec", "obuntu-win-shell --switcher", "Windows", "Quick window switcher", Some(HK_SWITCHER)),
         def_bind("SUPER SHIFT", "BackSpace", "exec", "obuntu-toggle gaps", "Windows", "Toggle window gaps (Focus Mode)", Some(HK_GAPS_TOGGLE)),
+        def_bind("SUPER ALT", "BackSpace", "exec", "obuntu-window aspect", "Windows", "Center lone window at 4:3 reading width (toggle)", Some(HK_ASPECT_CENTER)),
 
         // --- Navigation & Resizing ---
         def_bind("SUPER", "Left", "movefocus", "l", "Navigation", "Focus window on the left", Some(HK_FOCUS_AL)),
@@ -642,6 +646,8 @@ pub fn default_windows_catalog() -> Vec<ResolvedBind> {
         def_bind("SUPER", "Tab", "workspace", "e+1", "Virtual Desktops", "Next Virtual Desktop", Some(HK_WS_NEXT)),
         def_bind("SUPER SHIFT", "Tab", "workspace", "e-1", "Virtual Desktops", "Previous Virtual Desktop", Some(HK_WS_PREV)),
         def_bind("SUPER CTRL", "Tab", "workspace", "previous", "Virtual Desktops", "Switch back to last used Virtual Desktop", Some(HK_WS_PREV_USED)),
+        def_bind("SUPER", "mouse_down", "workspace", "e+1", "Virtual Desktops", "Scroll wheel down while holding Win -> Next Desktop", None),
+        def_bind("SUPER", "mouse_up", "workspace", "e-1", "Virtual Desktops", "Scroll wheel up while holding Win -> Previous Desktop", None),
 
         // --- Apps ---
         def_bind("SUPER SHIFT", "F", "exec", "obuntu-launch files", "Apps", "Open Flea File Manager (Files)", Some(HK_FILES)),
@@ -824,6 +830,7 @@ pub fn match_super_hotkey(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Option
         (false, false, false, x) if x == b'O' as u32 => Some(HK_PIN),
         (false, false, true, x) if x == b'O' as u32 => Some(HK_FLOAT_PIN),
         (false, false, true, VK_BACK) => Some(HK_GAPS_TOGGLE),
+        (false, true, false, VK_BACK) => Some(HK_ASPECT_CENTER),
         (false, false, false, VK_TAB) => Some(HK_WS_NEXT),
         (false, false, true, VK_TAB) => Some(HK_WS_PREV),
         (true, false, false, VK_TAB) => Some(HK_WS_PREV_USED),

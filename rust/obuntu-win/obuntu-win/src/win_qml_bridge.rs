@@ -853,6 +853,10 @@ fn handle_obuntu_window(args: &[String]) -> Result<(), String> {
             let _ = win_ops::send_wm_ipc(&WmCommand::SnapWindow { hwnd: None, zone });
             Ok(())
         }
+        "aspect" => {
+            let _ = win_ops::send_wm_ipc(&WmCommand::ToggleAspectCenter);
+            Ok(())
+        }
         "close" => {
             if let Some(hwnd) = args.get(1).and_then(|s| parse_hwnd_arg(s)) {
                 let _ = win_ops::send_wm_ipc(&WmCommand::CloseWindow { hwnd });

@@ -146,6 +146,16 @@ pub fn solve_dwindle_with_flip(
     out
 }
 
+/// Centers a lone tiled window at a comfortable 4:3 reading width (`Win+Alt+Backspace`).
+pub fn solve_aspect_center_rect(work_area: Rect, gaps_out: i32) -> Rect {
+    let usable = work_area.inset(gaps_out, gaps_out, gaps_out, gaps_out);
+    let target_w = ((usable.height as i64 * 4 / 3) as i32)
+        .max(640)
+        .min(usable.width);
+    let x = usable.x + (usable.width - target_w) / 2;
+    Rect::new(x, usable.y, target_w, usable.height)
+}
+
 /// Computes Aero Snap target rectangle for a named snap zone inside `work_area`.
 pub fn solve_snap_zone(zone: &str, work_area: Rect, gaps_out: i32, gaps_in: i32) -> Option<Rect> {
     let usable = work_area.inset(gaps_out, gaps_out, gaps_out, gaps_out);
@@ -343,6 +353,8 @@ pub struct WorkspaceManager {
     pub show_desktop: bool,
     pub gaps_disabled: bool,
     pub dwindle_flipped: bool,
+    /// When enabled (`Win+Alt+Backspace` / `obuntu-window aspect`), centers a lone tiled window at 4:3 width.
+    pub aspect_center: bool,
 }
 
 impl Default for WorkspaceManager {
@@ -366,6 +378,7 @@ impl Default for WorkspaceManager {
             show_desktop: false,
             gaps_disabled: false,
             dwindle_flipped: false,
+            aspect_center: false,
         }
     }
 }
@@ -552,6 +565,11 @@ impl WorkspaceManager {
         self.dwindle_flipped
     }
 
+    pub fn toggle_aspect_center(&mut self) -> bool {
+        self.aspect_center = !self.aspect_center;
+        self.aspect_center
+    }
+
     pub fn cycle_focus(&mut self, reverse: bool) -> Option<u64> {
         let list = self.active_workspace_windows();
         if list.is_empty() {
@@ -619,6 +637,9 @@ impl WorkspaceManager {
         if self.gaps_disabled {
             cfg.gaps_in = 0;
             cfg.gaps_out = 0;
+        }
+        if self.aspect_center && tiled.len() == 1 && self.layout != LayoutMode::Floating {
+            return vec![(tiled[0], solve_aspect_center_rect(work_area, cfg.gaps_out))];
         }
         match self.layout {
             LayoutMode::Dwindle => solve_dwindle_with_flip(&tiled, work_area, cfg, self.dwindle_flipped),

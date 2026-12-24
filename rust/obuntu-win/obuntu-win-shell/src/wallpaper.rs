@@ -28,7 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, GW_HWNDNEXT, HWND_BOTTOM, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ERASEBKGND,
     WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -297,6 +298,24 @@ unsafe extern "system" fn wp_wnd_proc(
             }
             0
         }
+        WM_DISPLAYCHANGE => {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            if let Some(lock) = WP.get() {
+                if let Ok(mut st) = lock.lock() {
+                    if st.vw != vw || st.vh != vh {
+                        st.vw = vw;
+                        st.vh = vh;
+                        reload_cached_wallpaper(&mut st);
+                    }
+                }
+            }
+            SetWindowPos(hwnd, HWND_BOTTOM, vx, vy, vw, vh, SWP_NOACTIVATE);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_WALLPAPER_CHECK);
             if let Some(lock) = WP.get() {
@@ -378,6 +397,12 @@ pub fn run_wallpaper() -> Result<(), String> {
         );
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_WALLPAPER_CHECK, 5000, None);
+        // Trim initial wallpaper decode scratch pages so idle WS stays lean
+        let _ = windows_sys::Win32::System::Threading::SetProcessWorkingSetSize(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+        );
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

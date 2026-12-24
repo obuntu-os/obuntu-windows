@@ -1514,6 +1514,13 @@ fn hyprland_parity_pin_snap_silent_move_gaps_and_extended_hotkeys() {
     assert_eq!(match_super_hotkey(b'O' as u32, false, false, false), Some(HK_PIN));
     assert_eq!(match_super_hotkey(b'O' as u32, true, false, false), Some(HK_FLOAT_PIN));
     assert_eq!(match_super_hotkey(VK_BACK, true, false, false), Some(HK_GAPS_TOGGLE));
+    assert_eq!(match_super_hotkey(VK_BACK, false, false, true), Some(HK_ASPECT_CENTER));
+    let aspect_r = crate::layout::solve_aspect_center_rect(wa, 8);
+    assert!(aspect_r.width < wa.width && aspect_r.x > 8);
+    assert_eq!(
+        decode_line::<WmCommand>(&encode_line(&WmCommand::ToggleAspectCenter).unwrap()).unwrap(),
+        WmCommand::ToggleAspectCenter
+    );
     assert_eq!(match_super_hotkey(b'E' as u32, false, false, true), Some(HK_EXPOSE_APP));
     assert_eq!(match_super_hotkey(b'3' as u32, true, false, true), Some(HK_MOVE_WS_SILENT_BASE + 3));
     assert!(is_repeatable_hotkey(HK_MASTER_SHRINK));
