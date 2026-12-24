@@ -13,6 +13,8 @@ mod win_phase4;
 #[cfg(windows)]
 mod win_phase5;
 #[cfg(windows)]
+mod win_qml_bridge;
+#[cfg(windows)]
 mod win_sys;
 #[cfg(windows)]
 mod win_update;
@@ -604,6 +606,7 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
+                let _ = active_hours;
                 println!(
                     "[linux] obuntu-win update (check={check_only}, apply={apply_flag}, live_only={live_only}, watch_staged={watch_staged}, bar_chip={bar_chip_only}, restart_apps={restart_apps}, dry_run={dry_run}) runs on Windows"
                 );

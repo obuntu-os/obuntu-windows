@@ -17,6 +17,7 @@ pub mod manifests;
 pub mod ntfs_index;
 pub mod obuntu_config;
 pub mod plugins;
+pub mod qml_bridge;
 pub mod redact;
 pub mod replacements;
 pub mod simd_ops;
