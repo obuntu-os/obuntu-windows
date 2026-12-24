@@ -33,7 +33,13 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_QUERY_VALUE, REG_MULTI_SZ,
 };
-use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+use windows_sys::Win32::System::Threading::{
+    OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+};
+
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+const WAIT_OBJECT_0_VAL: u32 = 0;
+const WAIT_TIMEOUT_VAL: u32 = 0x0000_0102;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -45,7 +51,14 @@ pub struct UpdateOptions {
     pub stage_only: bool,
     pub obuntu_only: bool,
     pub apply_staged_apps: bool,
+    pub watch_staged_apps: bool,
     pub restart_running_apps: bool,
+    pub bar_chip_only: bool,
+    pub install_task: bool,
+    pub uninstall_task: bool,
+    pub reload_driver_class: Option<String>,
+    pub restart_service: Option<String>,
+    pub hotswap_dir: Option<(PathBuf, String)>,
     pub active_hours: Option<(u32, u32)>,
     pub dry_run: bool,
     pub as_json: bool,
@@ -1178,10 +1191,368 @@ pub fn apply_closed_staged_apps(dry_run: bool) -> usize {
 }
 
 // ============================================================================
+// 5b. Zero-CPU Watch-and-Apply-On-Exit, NTFS Junction Hot-Swap,
+//     Background Live-Patch Task & Safe Driver / Service Live Reload
+// ============================================================================
+
+/// Zero-CPU Win32 `WaitForMultipleObjects` waiter for pre-staged running apps.
+/// The millisecond the user closes a staged app, Obuntu applies its pre-staged update silently
+/// and sends a local OSD notification, exiting automatically once all staged apps are applied
+/// (or after `max_wait_secs`).
+pub fn watch_and_apply_staged_apps(max_wait_secs: u64, dry_run: bool) -> Result<usize, String> {
+    let root = default_state_root();
+    let deadline = now_unix().saturating_add(max_wait_secs);
+    let mut total_applied = 0usize;
+
+    loop {
+        let Some(mut cached) = load_cached_update_state(&root) else {
+            return Ok(total_applied);
+        };
+        if cached.staged_running_apps.is_empty() || now_unix() >= deadline {
+            return Ok(total_applied);
+        }
+
+        let procs = snapshot_running_processes();
+        let mut still_waiting = Vec::new();
+        let mut handles: Vec<windows_sys::Win32::Foundation::HANDLE> = Vec::new();
+
+        for app in cached.staged_running_apps.drain(..) {
+            let pids = obuntu_win_core::updates::match_running_processes_for_app(
+                &app.id,
+                &app.name,
+                &procs,
+            );
+            if pids.is_empty() {
+                if !dry_run {
+                    let ok = Command::new("winget.exe")
+                        .args([
+                            "upgrade",
+                            "--id",
+                            &app.id,
+                            "-e",
+                            "--silent",
+                            "--accept-package-agreements",
+                            "--accept-source-agreements",
+                            "--disable-interactivity",
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false);
+                    if ok {
+                        total_applied += 1;
+                        if let Some(dir) = &app.staged_installer {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        let _ = send_local_notification(
+                            "Obuntu Live-Patch",
+                            &format!("{} updated live on close (0 reboots)", app.name),
+                            NotifyUrgency::Normal,
+                        );
+                        continue;
+                    }
+                } else {
+                    total_applied += 1;
+                    continue;
+                }
+            } else {
+                for pid in pids {
+                    if handles.len() < 64 {
+                        let h = unsafe { OpenProcess(SYNCHRONIZE_ACCESS, 0, pid) };
+                        if !h.is_null() {
+                            handles.push(h);
+                        }
+                    }
+                }
+            }
+            still_waiting.push(app);
+        }
+
+        cached.staged_running_apps = still_waiting;
+        if !dry_run {
+            let _ = save_cached_update_state(&root, &cached);
+        }
+
+        if cached.staged_running_apps.is_empty() || dry_run {
+            for h in handles {
+                unsafe { CloseHandle(h) };
+            }
+            return Ok(total_applied);
+        }
+
+        if handles.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        } else {
+            let rem_ms = deadline
+                .saturating_sub(now_unix())
+                .min(300)
+                .saturating_mul(1000) as u32;
+            let rc = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, rem_ms)
+            };
+            for h in handles {
+                unsafe { CloseHandle(h) };
+            }
+            if rc == WAIT_TIMEOUT_VAL {
+                continue;
+            }
+            if rc >= WAIT_OBJECT_0_VAL {
+                // Brief settle so child processes/file locks release completely
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+        }
+    }
+}
+
+/// Atomically swaps a Scoop-style / portable versioned app directory's `current` NTFS junction
+/// to `<app_root>\<new_version_subdir>` while existing instances keep running out of the old version!
+pub fn hot_swap_app_junction(
+    app_root: &Path,
+    new_version_subdir: &str,
+    dry_run: bool,
+) -> Result<PathBuf, String> {
+    let target = app_root.join(new_version_subdir);
+    if !target.is_dir() {
+        return Err(format!(
+            "new version directory does not exist: {}",
+            target.display()
+        ));
+    }
+    let current = app_root.join("current");
+    if dry_run {
+        println!(
+            "[dry-run] Would atomically flip NTFS junction {} -> {}",
+            current.display(),
+            target.display()
+        );
+        return Ok(current);
+    }
+
+    let pid = std::process::id();
+    let ts = now_unix();
+    let staged = app_root.join(format!("current.new.{pid}"));
+    let backup = app_root.join(format!("current.old.{ts}"));
+    let _ = std::fs::remove_dir(&staged);
+
+    let mk = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &staged.display().to_string(),
+            &target.display().to_string(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("mklink /J failed: {e}"))?;
+    if !mk.status.success() {
+        return Err(format!(
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mk.stderr).trim()
+        ));
+    }
+
+    let cur_w = to_wide(&current.display().to_string());
+    let stg_w = to_wide(&staged.display().to_string());
+    let bak_w = to_wide(&backup.display().to_string());
+    let had_cur = current.exists();
+
+    if had_cur {
+        let moved = unsafe { MoveFileExW(cur_w.as_ptr(), bak_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if moved == 0 {
+            let _ = std::fs::remove_dir(&staged);
+            return Err(format!("failed to rotate existing junction {}", current.display()));
+        }
+    }
+    let promoted = unsafe {
+        MoveFileExW(
+            stg_w.as_ptr(),
+            cur_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if promoted == 0 {
+        let _ = std::fs::remove_dir(&staged);
+        if had_cur {
+            unsafe { MoveFileExW(bak_w.as_ptr(), cur_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        }
+        return Err(format!("failed to promote staged junction {}", current.display()));
+    }
+    if had_cur {
+        // Removing an NTFS junction only deletes the reparse point, never the underlying old version files
+        let _ = std::fs::remove_dir(&backup);
+    }
+    Ok(current)
+}
+
+/// Registers a zero-idle-RAM Windows Scheduled Task (`ObuntuWinLivePatchTask`, every 4 hours)
+/// to refresh `update-state.json`, sync Defender intelligence live, and auto-apply closed staged apps.
+pub fn install_live_patch_task(dry_run: bool) -> Result<(), String> {
+    let exe = default_state_root().join("bin").join("obuntu-win.exe");
+    let exe_path = if exe.is_file() {
+        exe
+    } else {
+        std::env::current_exe().unwrap_or(exe)
+    };
+    if dry_run {
+        println!(
+            "[dry-run] Would register Scheduled Task 'ObuntuWinLivePatchTask' (every 4h): {} update --check --apply-staged",
+            exe_path.display()
+        );
+        return Ok(());
+    }
+    let exe_esc = exe_path.display().to_string().replace('\'', "''");
+    let ps = format!(
+        "$a = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument 'update --check --apply-staged'; \
+         $t1 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
+         $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Hours 4); \
+         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew; \
+         Register-ScheduledTask -TaskName 'ObuntuWinLivePatchTask' -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null"
+    );
+    let ok = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        return Err("Register-ScheduledTask ObuntuWinLivePatchTask failed".into());
+    }
+    println!("[update] Registered zero-idle-RAM background task 'ObuntuWinLivePatchTask' (every 4h).");
+    Ok(())
+}
+
+pub fn uninstall_live_patch_task(dry_run: bool) -> Result<(), String> {
+    if dry_run {
+        println!("[dry-run] Would remove Scheduled Task 'ObuntuWinLivePatchTask'");
+        return Ok(());
+    }
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Unregister-ScheduledTask -TaskName 'ObuntuWinLivePatchTask' -Confirm:$false -ErrorAction SilentlyContinue",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    println!("[update] Removed Scheduled Task 'ObuntuWinLivePatchTask'.");
+    Ok(())
+}
+
+/// Soft-reloads non-boot PnP device drivers (Display, Net, Bluetooth, MEDIA, HIDClass, etc.)
+/// via `pnputil /restart-device` without rebooting the Windows kernel.
+pub fn soft_reload_pnp_drivers(class_name: &str, dry_run: bool) -> Result<usize, String> {
+    if !obuntu_win_core::updates::is_safe_live_reload_driver_class(class_name) {
+        return Err(format!(
+            "Refusing to live-reload PnP class '{class_name}': only non-boot classes (Display, Net, Bluetooth, MEDIA, AudioEndpoint, HIDClass, Camera, USB) are permitted."
+        ));
+    }
+    let ps = format!(
+        "Get-PnpDevice -Class '{class_name}' -Status OK -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InstanceId"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Get-PnpDevice failed: {e}"))?;
+    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if dry_run {
+        println!(
+            "[dry-run] Would soft-reload {} non-boot PnP device(s) in class '{class_name}' via pnputil /restart-device",
+            ids.len()
+        );
+        return Ok(ids.len());
+    }
+    let mut reloaded = 0usize;
+    for id in &ids {
+        let ok = Command::new("pnputil.exe")
+            .args(["/restart-device", id])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            reloaded += 1;
+        }
+    }
+    println!("[update] Soft-reloaded {reloaded}/{} '{class_name}' PnP device(s) (0 kernel reboots).", ids.len());
+    Ok(reloaded)
+}
+
+/// Live-restarts a user-mode service cleanly, strictly refusing to stop protected security/kernel services.
+pub fn restart_safe_user_service(service_name: &str, dry_run: bool) -> Result<(), String> {
+    let manifest = obuntu_win_core::manifests::ServicesManifest::embedded()?;
+    if manifest.is_protected(service_name) {
+        return Err(format!(
+            "Refusing to stop/restart protected core security/system service '{service_name}'."
+        ));
+    }
+    if dry_run {
+        println!("[dry-run] Would live-restart user-mode service '{service_name}' (0 reboots)");
+        return Ok(());
+    }
+    let ok = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("Restart-Service -Name '{}' -ErrorAction Stop", service_name.replace('\'', "''")),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        return Err(format!("Restart-Service '{service_name}' failed (may require elevation or service not installed)"));
+    }
+    println!("[update] Live-restarted service '{service_name}' (0 reboots).");
+    Ok(())
+}
+
+// ============================================================================
 // 6. Unified `obuntu-win update` / `obuntu-win patch` Entrypoint
 // ============================================================================
 
 pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String> {
+    // Fast O(1) Quickshell `.qml` / Portable Plugin 1-line JSON chip output
+    if opts.bar_chip_only {
+        if let Some(cached) = load_cached_update_state(&default_state_root()) {
+            println!("{}", cached.to_bar_chip_json());
+            return Ok(cached);
+        }
+    }
+
+    if opts.install_task {
+        install_live_patch_task(opts.dry_run)?;
+    }
+    if opts.uninstall_task {
+        uninstall_live_patch_task(opts.dry_run)?;
+    }
+    if let Some((ref dir, ref ver)) = opts.hotswap_dir {
+        let cur = hot_swap_app_junction(dir, ver, opts.dry_run)?;
+        if !opts.as_json {
+            println!("[update] Atomic NTFS junction {} -> {ver} ready (0 reboots).", cur.display());
+        }
+    }
+    if let Some(ref cls) = opts.reload_driver_class {
+        let _ = soft_reload_pnp_drivers(cls, opts.dry_run)?;
+    }
+    if let Some(ref svc) = opts.restart_service {
+        restart_safe_user_service(svc, opts.dry_run)?;
+    }
+    if opts.watch_staged_apps {
+        let n = watch_and_apply_staged_apps(7200, opts.dry_run)?;
+        if !opts.as_json {
+            println!("[update] Watch-on-exit finished: applied {n} staged running app(s) (0 reboots).");
+        }
+        if let Some(cached) = load_cached_update_state(&default_state_root()) {
+            return Ok(cached);
+        }
+    }
+
     if let Some((s, e)) = opts.active_hours {
         configure_active_hours(s, e, opts.dry_run)?;
     }
@@ -1348,6 +1719,18 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
 
     if !opts.dry_run {
         let _ = save_cached_update_state(&default_state_root(), &snap);
+        if (opts.apply || opts.live_only)
+            && !opts.watch_staged_apps
+            && !snap.staged_running_apps.is_empty()
+        {
+            // Spawn zero-CPU WaitForMultipleObjects waiter so staged running apps auto-upgrade on close
+            if let Ok(cur_exe) = std::env::current_exe() {
+                let _ = Command::new(cur_exe)
+                    .args(["update", "--watch-staged"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+        }
         if (opts.apply || opts.live_only || opts.obuntu_only) && snap.total_applied_live() > 0 {
             let body = if snap.kernel_baseline.reboot_required {
                 format!(

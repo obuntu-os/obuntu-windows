@@ -1318,7 +1318,7 @@ unsafe extern "system" fn topbar_wnd_proc(
                     } else if point_in_rect(x, y, &st.ai_box) {
                         action = Some(93u8);
                     } else if point_in_rect(x, y, &st.update_box) {
-                        action = Some(97u8);
+                        action = Some(98u8);
                     } else if point_in_rect(x, y, &st.perf_box) {
                         action = Some(94u8);
                     } else if point_in_rect(x, y, &st.vol_box) {
@@ -1386,7 +1386,7 @@ unsafe extern "system" fn topbar_wnd_proc(
                         .arg("--ai")
                         .spawn();
                 }
-                Some(97) => {
+                Some(98) => {
                     let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
                         .arg("--updates")
                         .spawn();

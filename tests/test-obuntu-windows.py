@@ -55,6 +55,7 @@ class ObuntuWindowsTests(unittest.TestCase):
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/replacements.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/simd_ops.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/subsystems.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/updates.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/wm_config.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-wm/src/win_wm.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-shell/src/win_shell.rs",
@@ -63,7 +64,9 @@ class ObuntuWindowsTests(unittest.TestCase):
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_index.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_linux.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_ops.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_update.rs",
             REPO_ROOT / "docs/OBUNTU-WINDOWS.md",
+            REPO_ROOT / "docs/REBOOTLESS-PATCHING.md",
             REPO_ROOT / "docs/RUST-SUBSYSTEMS-AND-EXTREME-SLIM-PLAN.md",
         ]
         for path in expected:

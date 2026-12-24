@@ -151,6 +151,16 @@ FLAGS:
                               atomic hot-swap, WUA irbNeverReboots) + hot-stage reboot KBs on disk
   --stage-only                Silently download & pre-stage pending Windows Updates (0 reboots)
   --obuntu-only               Atomic shadow-copy hot-swap of obuntu-win* & flea* binaries + live WM reload
+  --apply-staged              Upgrade any previously pre-staged running apps that the user has now closed
+  --watch-staged              Zero-CPU Win32 WaitForMultipleObjects daemon: auto-upgrades staged running
+                              apps the instant they exit (spawned automatically when running apps are staged)
+  --restart-apps              Gracefully send CloseMainWindow() to locked running apps, upgrade & relaunch
+  --hotswap-dir <root> <ver>  Atomically flip a portable app's `current` NTFS junction to `<ver>` while running
+  --reload-drivers <class>    Soft-reload non-boot PnP drivers (Display, Net, Bluetooth, MEDIA, HIDClass)
+  --restart-service <name>    Live-restart a non-protected user-mode service (enforces ServicesManifest guards)
+  --bar-chip                  Emit 1-line JSON chip for real Quickshell `TopBar.qml` & portable bar plugins
+  --install-task              Register zero-idle-RAM `ObuntuWinLivePatchTask` (every 4h)
+  --uninstall-task            Remove `ObuntuWinLivePatchTask`
   --active-hours <START-END>  Configure Home/Pro-compatible UX\Settings Active Hours (e.g. 08-23)
   --commit-on-shutdown        Schedule staged baseline KBs to commit cleanly on user shutdown (no forced timer)
   --dry-run                   Show exact actions without modifying system state

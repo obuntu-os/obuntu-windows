@@ -1002,7 +1002,17 @@ Git                          Git.Git                      2.47.0    2.47.1    wi
     snap.kernel_baseline.staged_kbs = vec![kbs[0].clone()];
     assert_eq!(snap.topbar_badge(), Some(("⟳ KB5051987 (2d)".into(), "red")));
 
-    // 6. WmCommand::HotReload IPC codec roundtrip
+    // 6. Quickshell `.qml` / Portable Plugin 1-line JSON chip + safe PnP driver class guard
+    let chip = snap.to_bar_chip_json();
+    assert_eq!(chip["text"], "⟳ KB5051987 (2d)");
+    assert_eq!(chip["color"], "red");
+    assert_eq!(chip["reboot_required"], true);
+    assert!(crate::updates::is_safe_live_reload_driver_class("Display"));
+    assert!(crate::updates::is_safe_live_reload_driver_class("Net"));
+    assert!(!crate::updates::is_safe_live_reload_driver_class("DiskDrive"));
+    assert!(!crate::updates::is_safe_live_reload_driver_class("System"));
+
+    // 7. WmCommand::HotReload IPC codec roundtrip
     let line = encode_line(&WmCommand::HotReload).expect("encode hotreload");
     assert_eq!(decode_line::<WmCommand>(&line).expect("decode"), WmCommand::HotReload);
 }

@@ -285,6 +285,55 @@ impl UpdateStateSnapshot {
         }
         None
     }
+
+    /// Emits the canonical 1-line Obuntu Portable Plugin & Quickshell `.qml` chip JSON
+    /// (`{"text", "color", "tooltip", "on_click", "reboot_required", "live_available", "staged_running"}`)
+    /// so real Quickshell `TopBar.qml` `Process {}` and portable bar plugins consume the exact same state.
+    pub fn to_bar_chip_json(&self) -> serde_json::Value {
+        let (text, color) = match self.topbar_badge() {
+            Some((t, c)) => (t, c),
+            None => (String::new(), "muted"),
+        };
+        let tooltip = if self.kernel_baseline.reboot_required {
+            format!(
+                "Kernel baseline staged ({}) · CE+ SLA: {} · Click for Live-Patch Center",
+                self.kernel_baseline.reasons.join(", "),
+                if self.ceplus_sla.compliant { "OK" } else { "OVERDUE" }
+            )
+        } else if !self.staged_running_apps.is_empty() {
+            format!(
+                "{} running app update(s) pre-staged — will apply automatically on close",
+                self.staged_running_apps.len()
+            )
+        } else if self.total_live_available() > 0 {
+            format!(
+                "{} zero-reboot live update(s) ready · Click to patch without rebooting",
+                self.total_live_available()
+            )
+        } else {
+            format!("All live layers up to date · {}", self.hotpatch.reason)
+        };
+        serde_json::json!({
+            "text": text,
+            "color": color,
+            "tooltip": tooltip,
+            "on_click": "obuntu-win-shell.exe --updates",
+            "reboot_required": self.kernel_baseline.reboot_required,
+            "live_available": self.total_live_available(),
+            "staged_running": self.staged_running_apps.len(),
+            "ceplus_compliant": self.ceplus_sla.compliant,
+            "hotpatch_active": self.hotpatch.active,
+        })
+    }
+}
+
+/// Strictly validates whether a Windows PnP device class is safe for live soft-reload
+/// (`pnputil /restart-device`) without risking boot/storage/kernel instability.
+pub fn is_safe_live_reload_driver_class(class_name: &str) -> bool {
+    matches!(
+        class_name.trim().to_ascii_lowercase().as_str(),
+        "display" | "net" | "bluetooth" | "media" | "audioendpoint" | "hidclass" | "camera" | "usb"
+    )
 }
 
 /// Evaluates Cyber Essentials Plus v3.3.1 14-day SLA across pending security KBs.
