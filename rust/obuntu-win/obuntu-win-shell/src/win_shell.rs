@@ -2457,10 +2457,31 @@ pub fn run_supervisor() -> Result<(), String> {
     // Start the local notification pipe listener (replaces WpnService / Action Center)
     spawn_notify_pipe_server();
 
-    // Start the native Wallpaper surface (hyprpaper twin), Top Bar, and Bottom Dock (monitored & auto-restarted)
+    // Start the native Wallpaper surface (hyprpaper twin), plus REAL Obuntu Quickshell (all .qml files!)
+    // if quickshell.exe + %LOCALAPPDATA%\Obuntu\quickshell\shell.qml are installed; otherwise fall back to GDI bar/dock.
+    let qs_exe = sibling_exe("quickshell.exe");
+    let qs_shell_qml = default_state_root().join("quickshell").join("shell.qml");
+    let use_real_quickshell = qs_exe.is_file() && qs_shell_qml.is_file();
+
     let mut wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
-    let mut bar_child = Command::new(&shell_exe).spawn().ok();
-    let mut dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
+    let mut qs_child = if use_real_quickshell {
+        Command::new(&qs_exe)
+            .args(["-p", &qs_shell_qml.display().to_string()])
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+    let mut bar_child = if !use_real_quickshell {
+        Command::new(&shell_exe).spawn().ok()
+    } else {
+        None
+    };
+    let mut dock_child = if !use_real_quickshell {
+        Command::new(&shell_exe).arg("--dock").spawn().ok()
+    } else {
+        None
+    };
     let mut crashes: Vec<Instant> = Vec::new();
 
     loop {
@@ -2474,7 +2495,7 @@ pub fn run_supervisor() -> Result<(), String> {
         };
 
         let exit_status = loop {
-            // Keep Wallpaper, Top Bar & Bottom Dock alive even if one is accidentally closed
+            // Keep Wallpaper + Real Quickshell (or GDI fallback) alive even if accidentally closed
             if let Some(ref mut w) = wp_child {
                 if matches!(w.try_wait(), Ok(Some(_))) {
                     wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
@@ -2482,19 +2503,35 @@ pub fn run_supervisor() -> Result<(), String> {
             } else {
                 wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
             }
-            if let Some(ref mut b) = bar_child {
-                if matches!(b.try_wait(), Ok(Some(_))) {
+            if use_real_quickshell {
+                if let Some(ref mut q) = qs_child {
+                    if matches!(q.try_wait(), Ok(Some(_))) {
+                        qs_child = Command::new(&qs_exe)
+                            .args(["-p", &qs_shell_qml.display().to_string()])
+                            .spawn()
+                            .ok();
+                    }
+                } else {
+                    qs_child = Command::new(&qs_exe)
+                        .args(["-p", &qs_shell_qml.display().to_string()])
+                        .spawn()
+                        .ok();
+                }
+            } else {
+                if let Some(ref mut b) = bar_child {
+                    if matches!(b.try_wait(), Ok(Some(_))) {
+                        bar_child = Command::new(&shell_exe).spawn().ok();
+                    }
+                } else {
                     bar_child = Command::new(&shell_exe).spawn().ok();
                 }
-            } else {
-                bar_child = Command::new(&shell_exe).spawn().ok();
-            }
-            if let Some(ref mut d) = dock_child {
-                if matches!(d.try_wait(), Ok(Some(_))) {
+                if let Some(ref mut d) = dock_child {
+                    if matches!(d.try_wait(), Ok(Some(_))) {
+                        dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
+                    }
+                } else {
                     dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
                 }
-            } else {
-                dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
             }
 
             match wm_child.try_wait() {
@@ -2504,7 +2541,7 @@ pub fn run_supervisor() -> Result<(), String> {
             }
         };
 
-        // Code 42 = another WM instance already holds Local\ObuntuWinWmSingleton; keep bar/dock alive!
+        // Code 42 = another WM instance already holds Local\ObuntuWinWmSingleton; keep shell alive!
         if matches!(&exit_status, Ok(s) if s.code() == Some(42)) {
             std::thread::sleep(Duration::from_secs(2));
             continue;
@@ -2514,6 +2551,9 @@ pub fn run_supervisor() -> Result<(), String> {
             // Intentional WM exit (Alt+Shift+Q): cleanly launch explorer.exe so user isn't stranded
             if let Some(mut wp) = wp_child.take() {
                 let _ = wp.kill();
+            }
+            if let Some(mut q) = qs_child.take() {
+                let _ = q.kill();
             }
             if let Some(mut bar) = bar_child.take() {
                 let _ = bar.kill();
@@ -2531,6 +2571,9 @@ pub fn run_supervisor() -> Result<(), String> {
         if crashes.len() >= 3 {
             if let Some(mut wp) = wp_child.take() {
                 let _ = wp.kill();
+            }
+            if let Some(mut q) = qs_child.take() {
+                let _ = q.kill();
             }
             if let Some(mut bar) = bar_child.take() {
                 let _ = bar.kill();

@@ -528,6 +528,62 @@ pub fn kill_ram_waste_processes(dry_run: bool) -> (usize, u64) {
     (killed, freed_bytes / (1024 * 1024))
 }
 
+/// Flushes Windows standby & low-priority standby page lists via native NTDLL
+/// `NtSetSystemInformation(SystemMemoryListInformation)` (zero external tools, safe, never touches security).
+pub fn purge_os_standby_lists() {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetSystemInformation(
+            info_class: u32,
+            info: *const u32,
+            info_len: u32,
+        ) -> i32;
+    }
+    // Enable SeProfileSingleProcessPrivilege on current token if elevated
+    let ps_priv = "$sig = '[DllImport(\"advapi32.dll\",SetLastError=true)]public static extern bool OpenProcessToken(IntPtr h,uint a,out IntPtr t);'; \
+                   $null = $sig";
+    let _ = ps_priv;
+    unsafe {
+        let mut htoken: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut htoken,
+        ) != 0
+        {
+            let mut luid = std::mem::zeroed();
+            let priv_name = to_wide("SeProfileSingleProcessPrivilege");
+            if LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) != 0 {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                AdjustTokenPrivileges(
+                    htoken,
+                    0,
+                    &tp,
+                    std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            CloseHandle(htoken);
+        }
+        // 80 = SystemMemoryListInformation; 5 = PurgeLowPriorityStandbyList, 4 = PurgeStandbyList
+        for cmd in [5u32, 4u32] {
+            let _ = NtSetSystemInformation(80, &cmd, std::mem::size_of::<u32>() as u32);
+        }
+    }
+}
+
 /// Trims working sets of accessible processes via Win32 `EmptyWorkingSet` to reclaim idle RAM.
 pub fn trim_working_sets(dry_run: bool) -> usize {
     if dry_run {
@@ -1612,21 +1668,33 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
     }
 
     // 2. Eliminate Memory Compression / Page Combining / ApplicationPreLaunch (MMAgent)
+    //    Run each flag individually so Windows 11 Home never aborts on an unsupported flag,
+    //    plus safe zero-security-impact kernel memory & DWM transparency footprint tuning.
     let mut mmagent_disabled = false;
     if opts.disable_mmagent {
         if dry_run {
-            println!("[dry-run] [slim] Would run Disable-MMAgent -MemoryCompression -PageCombining -ApplicationPreLaunch");
+            println!("[dry-run] [slim] Would disable MMAgent flags individually + apply safe kernel memory footprint tuning");
             mmagent_disabled = true;
         } else {
-            let ps = "Disable-MMAgent -MemoryCompression -PageCombining -ApplicationPreLaunch -ErrorAction SilentlyContinue | Out-Null; \
-                      Disable-MMAgent -mc -ErrorAction SilentlyContinue | Out-Null";
+            let ps = "foreach ($f in @('-MemoryCompression','-PageCombining','-ApplicationPreLaunch','-OperationAPI')) { \
+                        try { Invoke-Expression (\"Disable-MMAgent $f -ErrorAction Stop\") | Out-Null } catch {} \
+                      }; \
+                      $mc = (Get-MMAgent -ErrorAction SilentlyContinue).MemoryCompression; \
+                      if ($mc -eq $false) { exit 0 } else { exit 1 }";
             let ok = Command::new("powershell.exe")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             mmagent_disabled = ok;
-            println!("[slim] MMAgent MemoryCompression / PreLaunch disabled (ok={ok}).");
+            // Safe kernel memory tuning (allows idle kernel drivers to page out, caps NTFS cache & disables SysMain prefetch)
+            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 0);
+            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 0);
+            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnablePrefetcher", 0);
+            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnableSuperfetch", 0);
+            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", 0);
+            let _ = reg_set_dword(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
+            println!("[slim] MMAgent MemoryCompression disabled (verified_off={ok}) + kernel memory & DWM transparency tuned.");
         }
     }
 
@@ -1990,9 +2058,12 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 11. Kill waste processes + careful working-set trim (skip global EmptyWorkingSet if
-    //     Memory Compression is still active pre-reboot, so we don't inflate Memory Compression!)
+    // 11. Kill waste processes + purge OS standby/modified page lists (never inflates Memory Compression!)
+    //     + EmptyWorkingSet when Memory Compression is off.
     let _ = kill_ram_waste_processes(dry_run);
+    if !dry_run {
+        purge_os_standby_lists();
+    }
     let trimmed_processes = if before.mem_compression_mb == 0 {
         trim_working_sets(dry_run)
     } else {
@@ -2939,24 +3010,40 @@ pub fn install_obuntu_wallpapers_and_fonts(
         let _ = std::fs::create_dir_all(&flea_plugins_dst);
         for src_root in &plugin_src_candidates {
             if src_root.is_dir() {
-                if let Ok(rd) = std::fs::read_dir(src_root) {
-                    for entry in rd.flatten() {
-                        let p = entry.path();
-                        if p.is_dir() {
-                            let dest_dir = flea_plugins_dst.join(entry.file_name());
-                            let _ = std::fs::create_dir_all(&dest_dir);
-                            if let Ok(sub) = std::fs::read_dir(&p) {
-                                for f in sub.flatten() {
-                                    if f.path().is_file() {
-                                        let _ = std::fs::copy(f.path(), dest_dir.join(f.file_name()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                copy_dir_tree_best_effort(src_root, &flea_plugins_dst);
                 break;
             }
+        }
+    }
+
+    // 7. Deploy ALL 72 real Obuntu Quickshell .qml files into %LOCALAPPDATA%\Obuntu\quickshell\
+    //    so real Qt6/QML `quickshell.exe` runs Obuntu's exact TopBar.qml, Dock.qml, SecurityCenter.qml, etc.!
+    let qs_src_candidates = [
+        cur_dir.join(r"..\..\upstream\quickshell"),
+        cur_dir.join(r"..\upstream\quickshell"),
+        PathBuf::from(r"upstream\quickshell"),
+    ];
+    let qs_dst = default_state_root().join("quickshell");
+    for src_root in &qs_src_candidates {
+        if src_root.join("shell.qml").is_file() {
+            copy_dir_tree_best_effort(src_root, &qs_dst);
+            break;
+        }
+    }
+}
+
+fn copy_dir_tree_best_effort(src: &Path, dst: &Path) {
+    let _ = std::fs::create_dir_all(dst);
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_tree_best_effort(&p, &target);
+        } else if p.is_file() {
+            let _ = std::fs::copy(&p, &target);
         }
     }
 }

@@ -163,14 +163,14 @@ def sync_from_root(obuntu_root: pathlib.Path, repo_label: str, ref_label: str, c
         shutil.copytree(flea_plugins_src, up_flea)
         flea_ids = sorted(p.name for p in up_flea.iterdir() if p.is_dir())
 
-    # 5. Canonical Quickshell UI token & TopBar/Dock specs
+    # 5. Canonical Quickshell QML tree (ALL real Obuntu .qml files for native Windows Qt6 quickshell.exe)
     up_qs = REPO_ROOT / "upstream/quickshell"
-    up_qs.mkdir(parents=True, exist_ok=True)
-    for rel in ("theme/Theme.qml", "panels/TopBar.qml", "panels/Dock.qml"):
-        src = qs_src / rel
-        if src.is_file():
-            dst = up_qs / pathlib.Path(rel).name
-            shutil.copy2(src, dst)
+    if up_qs.exists():
+        shutil.rmtree(up_qs)
+    qs_count = 0
+    if qs_src.is_dir():
+        shutil.copytree(qs_src, up_qs)
+        qs_count = sum(1 for _ in up_qs.rglob("*.qml"))
 
     # 5b. Canonical Obuntu theme wallpapers & Nerd Font symbols
     wp_out = REPO_ROOT / "windows/themes/wallpapers"
