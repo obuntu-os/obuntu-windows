@@ -1,0 +1,45 @@
+name: Sync Canonical Customizations from obuntu-os/obuntu
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of obuntu-os/obuntu to pull from'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull themes, privacy opt-outs, Hyprland configs & Flea plugins from obuntu-os/obuntu
+        run: |
+          python3 scripts/sync-from-obuntu.py --ref "${{ github.event.inputs.ref || 'master' }}"
+
+      - name: Verify unit tests after sync
+        run: python3 tests/test-obuntu-windows.py
+
+      - name: Open PR if customizations changed
+        run: |
+          if git diff --quiet && [ -z "$(git status --porcelain)" ]; then
+            echo "Already up to date with obuntu-os/obuntu."
+            exit 0
+          fi
+          git config user.name "obuntu-sync-bot"
+          git config user.email "bot@obuntu.local"
+          BR="chore/sync-obuntu-$(date +%Y%m%d)"
+          git checkout -B "$BR"
+          git add -A
+          git commit -m "chore(sync): pull latest themes, privacy opt-outs, Hyprland & Flea configs from obuntu-os/obuntu"
+          git push -f origin "$BR"
+          gh pr create --fill --base main --head "$BR" || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

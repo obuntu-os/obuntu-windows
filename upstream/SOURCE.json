@@ -1,0 +1,11 @@
+{
+  "upstream_repo": "obuntu-os/obuntu",
+  "upstream_ref": "master",
+  "themes_count": 27,
+  "cli_privacy_optouts_count": 17,
+  "flea_plugins": [
+    "obuntu.android",
+    "obuntu.appimage",
+    "obuntu.tailscale"
+  ]
+}
