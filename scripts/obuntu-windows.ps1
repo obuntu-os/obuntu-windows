@@ -145,6 +145,40 @@ function Find-ObuntuWinRustExe {
     return $null
 }
 
+function Ensure-ObuntuNativeLayerBundles {
+    param([switch]$DryRun)
+    $binDir = Join-Path $env:LOCALAPPDATA "Obuntu\bin"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $bundles = @(
+        @{
+            Name  = "Quickshell (Real Qt6/QML + D3D11 RHI)"
+            Check = (Join-Path $binDir "quickshell.exe")
+            Url   = "https://github.com/obuntu-os/quickshell/releases/download/win-latest/quickshell-windows-x86_64.zip"
+        },
+        @{
+            Name  = "Flea (Real GPUI D3D11 + DirectWrite)"
+            Check = (Join-Path $binDir "flea-gui.exe")
+            Url   = "https://github.com/obuntu-os/flea/releases/download/win-latest/flea-windows-x86_64.zip"
+        }
+    )
+    foreach ($b in $bundles) {
+        if (Test-Path $b.Check) { continue }
+        if ($DryRun) {
+            Write-Host "[dry-run] Would download $($b.Name) from $($b.Url) -> $binDir" -ForegroundColor DarkGray
+            continue
+        }
+        try {
+            $tmpZip = Join-Path $env:TEMP ("obuntu-" + [IO.Path]::GetFileName($b.Url))
+            Write-Host "[obuntu-win] Downloading $($b.Name) ..." -ForegroundColor Cyan
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $b.Url -OutFile $tmpZip
+            Expand-Archive -Path $tmpZip -DestinationPath $binDir -Force
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip
+        } catch {
+            Write-Warning "[obuntu-win] Optional bundle download skipped ($($b.Name)): $($_.Exception.Message)"
+        }
+    }
+}
+
 $RustExe = Find-ObuntuWinRustExe
 if ($Gui) {
     if ($RustExe) {
@@ -168,6 +202,7 @@ if ($RustExe) {
     } elseif ($Doctor) {
         $rArgs += @("doctor")
     } elseif ($Defaults) {
+        Ensure-ObuntuNativeLayerBundles -DryRun:$DryRun
         $rArgs += @("apply", "--profile", $Profile, "--shell", $ShellMode, "--theme", $Theme, "--browser", $Browser)
         if ($DeepDiskSlim)    { $rArgs += @("--winsxs", "--compact-os", "--no-hiberfil", "--cap-pagefile") }
         if ($KeepXbox)        { $rArgs += "--keep-xbox" }
@@ -371,6 +406,7 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
 
 # Delegate directly to the native Rust orchestrator when available (fastest & most complete path)
 if ($RustExe -and -not $optPackages) {
+    if ($optDesktop) { Ensure-ObuntuNativeLayerBundles -DryRun:$DryRun }
     $applyArgs = @("apply", "--profile", $Profile, "--shell", $(if ($optDesktop) { $ShellMode } else { "overlay" }), "--theme", $Theme, "--browser", $Browser)
     if ($optDeepDisk)  { $applyArgs += @("--winsxs", "--compact-os", "--no-hiberfil", "--cap-pagefile") }
     if ($KeepXbox)     { $applyArgs += "--keep-xbox" }
