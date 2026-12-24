@@ -52,7 +52,7 @@ jobs:
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "plugin", "list")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "linux", "enable")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "linux", "status")
-          Invoke-Checked @(".\dist\windows\obuntu-win.exe", "linux", "shell", "uname -a")
+          Invoke-Checked @(".\dist\windows\obuntu-win.exe", "linux", "shell", "uname -a && free && dpkg -l")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "apt", "search", "ripgrep")
           Invoke-Checked @(".\dist\windows\obuntu-win.exe", "doctor")
           Write-Host "=== 3. Live Explorer-Free Apply inside disposable VM ==="

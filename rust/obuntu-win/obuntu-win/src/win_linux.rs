@@ -196,7 +196,7 @@ pub fn run_obuntu_shell(args: &[String]) -> Result<(), String> {
     let cur_path = std::env::var("PATH").unwrap_or_default();
     let mut new_path = format!("{};{};{}", lbin.display(), obin.display(), cur_path);
     if let Some(gusr) = find_git_usr_bin() {
-        new_path = format!("{};{new_path}", gusr.display());
+        new_path = format!("{};{};{};{}", lbin.display(), obin.display(), gusr.display(), cur_path);
     }
     let mut cmd = Command::new(&sh);
     cmd.env("PATH", new_path)
@@ -462,11 +462,19 @@ pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
     }
 
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir linux-bin: {e}"))?;
+    let exe_posix = exe_str.replace('\\', "/");
     let mut count = 0usize;
     for &(shim, target) in NATIVE_LINUX_SHIMS {
+        // 1. Windows PowerShell / CMD shim (`<shim>.cmd`)
         let path = bin_dir.join(format!("{shim}.cmd"));
         let body = format!("@echo off\r\n\"{exe_str}\" linux cmd {target} %*\r\n");
         std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        // 2. Extensionless POSIX wrapper (`<shim>`) so `obuntu` / bash / sh resolves commands directly!
+        if !matches!(shim, "bash" | "sh") {
+            let posix_path = bin_dir.join(shim);
+            let posix_body = format!("#!/usr/bin/env sh\nexec \"{exe_posix}\" linux cmd {target} \"$@\"\n");
+            let _ = std::fs::write(&posix_path, posix_body);
+        }
         count += 1;
     }
 
@@ -498,6 +506,7 @@ pub fn remove_linux_shims() -> Result<(), String> {
     let bin_dir = default_linux_bin_dir();
     for &(shim, _) in NATIVE_LINUX_SHIMS {
         let _ = std::fs::remove_file(bin_dir.join(format!("{shim}.cmd")));
+        let _ = std::fs::remove_file(bin_dir.join(shim));
     }
     println!("[linux] Removed Obuntu command shims from {}.", bin_dir.display());
     Ok(())
