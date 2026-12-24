@@ -451,6 +451,21 @@ fn main() {
                 println!("[linux] notify ({urgency:?}): {title} — {body}");
             }
         }
+        "security" | "security-center" => {
+            #[cfg(windows)]
+            {
+                let shell = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("obuntu-win-shell.exe")))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| std::path::PathBuf::from("obuntu-win-shell.exe"));
+                let _ = std::process::Command::new(shell).arg("--security").spawn();
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] security center popup launches obuntu-win-shell.exe --security on Windows");
+            }
+        }
         "security-status" => {
             #[cfg(windows)]
             {

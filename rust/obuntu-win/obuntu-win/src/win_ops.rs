@@ -2923,6 +2923,42 @@ pub fn install_obuntu_wallpapers_and_fonts(
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_fonts])
             .output();
     }
+
+    // 6. Sync ALL official Obuntu Flea plugins (obuntu.tailscale, obuntu.android, obuntu.appimage)
+    //    into ~/.config/flea/plugins/ so real GPUI Flea loads them immediately on Windows!
+    let plugin_src_candidates = [
+        cur_dir.join(r"..\..\upstream\flea\plugins"),
+        cur_dir.join(r"..\upstream\flea\plugins"),
+        PathBuf::from(r"upstream\flea\plugins"),
+    ];
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let flea_plugins_dst = PathBuf::from(&home)
+            .join(".config")
+            .join("flea")
+            .join("plugins");
+        let _ = std::fs::create_dir_all(&flea_plugins_dst);
+        for src_root in &plugin_src_candidates {
+            if src_root.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(src_root) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            let dest_dir = flea_plugins_dst.join(entry.file_name());
+                            let _ = std::fs::create_dir_all(&dest_dir);
+                            if let Ok(sub) = std::fs::read_dir(&p) {
+                                for f in sub.flatten() {
+                                    if f.path().is_file() {
+                                        let _ = std::fs::copy(f.path(), dest_dir.join(f.file_name()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
 }
 
 pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {

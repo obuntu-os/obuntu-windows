@@ -273,6 +273,12 @@ pub fn builtin_palette_items() -> Vec<PaletteItem> {
             action: PaletteAction::BuiltIn("plugins".into()),
         },
         PaletteItem {
+            title: "Security Center (Obuntu)".into(),
+            subtitle: "Defender, Firewall, Updates, Privacy & Integrity status popup".into(),
+            category: "Security".into(),
+            action: PaletteAction::BuiltIn("security_center".into()),
+        },
+        PaletteItem {
             title: "Obuntu Doctor (Health & Bloat Check)".into(),
             subtitle: "Security, RAM, browser & bloat report — replaces Get Help".into(),
             category: "Security".into(),

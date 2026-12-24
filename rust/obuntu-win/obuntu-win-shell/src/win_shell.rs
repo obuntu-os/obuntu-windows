@@ -698,6 +698,91 @@ fn draw_power_icon(hdc: HDC, cx: i32, cy: i32, col_hex: &str) {
     stroke_line(hdc, cx, cy - 6, cx, cy, col, 2);
 }
 
+/// Clean vector microchip glyph matching `TopBar.qml`'s `󰻠` (replaces `"CPU "` text!).
+fn draw_cpu_icon(hdc: HDC, cx: i32, cy: i32, col_hex: &str, bg_hex: &str) {
+    let col = hex_to_colorref(col_hex);
+    let body = RECT { left: cx - 4, top: cy - 4, right: cx + 5, bottom: cy + 5 };
+    fill_round_rect_shell(hdc, &body, 2, bg_hex, Some(col_hex));
+    let core = RECT { left: cx - 1, top: cy - 1, right: cx + 2, bottom: cy + 2 };
+    fill_round_rect_shell(hdc, &core, 1, col_hex, Some(col_hex));
+    // 2 pins per side
+    for d in [-2, 2] {
+        stroke_line(hdc, cx + d, cy - 6, cx + d, cy - 4, col, 1);
+        stroke_line(hdc, cx + d, cy + 5, cx + d, cy + 7, col, 1);
+        stroke_line(hdc, cx - 6, cy + d, cx - 4, cy + d, col, 1);
+        stroke_line(hdc, cx + 5, cy + d, cx + 7, cy + d, col, 1);
+    }
+}
+
+/// Clean flush monochrome Wi-Fi/Network icon + optional green Tailscale/VPN dot (exact `TopBar.qml`).
+fn draw_wifi_icon(hdc: HDC, cx: i32, cy: i32, col_hex: &str, tunnel_up: bool, green_hex: &str) {
+    let col = hex_to_colorref(col_hex);
+    unsafe {
+        let pen = CreatePen(PS_SOLID as i32, 1, col);
+        let op = SelectObject(hdc, pen as _);
+        Arc(hdc, cx - 6, cy - 4, cx + 7, cy + 9, cx + 5, cy - 1, cx - 5, cy - 1);
+        Arc(hdc, cx - 4, cy - 1, cx + 5, cy + 8, cx + 3, cy + 1, cx - 3, cy + 1);
+        SelectObject(hdc, op);
+        DeleteObject(pen as _);
+    }
+    let dot = RECT { left: cx - 1, top: cy + 2, right: cx + 2, bottom: cy + 5 };
+    fill_round_rect_shell(hdc, &dot, 2, col_hex, Some(col_hex));
+    if tunnel_up {
+        let gdot = RECT { left: cx + 6, top: cy - 2, right: cx + 11, bottom: cy + 3 };
+        fill_round_rect_shell(hdc, &gdot, 5, green_hex, Some(green_hex));
+    }
+}
+
+fn is_process_running_fast(target_lower: &str) -> bool {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = false;
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+            if name == target_lower {
+                found = true;
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+fn query_bar_sec_alert() -> Option<String> {
+    let exe = sibling_exe("obuntu-win.exe");
+    let out = Command::new(exe)
+        .args(["security-status", "--json"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s: obuntu_win_core::subsystems::SecurityCenterSummary =
+        serde_json::from_slice(&out.stdout).ok()?;
+    if s.update_reboot_pending {
+        return Some("● restart".into());
+    }
+    if s.overall_status == "attention" || !s.telemetry_minimised || !s.recall_disabled {
+        return Some("● sec".into());
+    }
+    None
+}
+
 
 
 fn read_clipboard_text() -> String {
@@ -957,6 +1042,9 @@ struct BarState {
     ram_pct: u32,
     clock: String,
     ai_control: AiControlState,
+    tailscale_up: bool,
+    sec_alert: Option<String>,
+    refresh_ticks: u32,
     hover_x: i32,
     hover_y: i32,
     ws_hitboxes: Vec<(u8, RECT)>,
@@ -964,8 +1052,10 @@ struct BarState {
     menu_box: RECT,
     close_win_box: RECT,
     pilot_box: RECT,
+    sec_box: RECT,
     ai_box: RECT,
     perf_box: RECT,
+    net_box: RECT,
     vol_box: RECT,
     bat_box: RECT,
     power_box: RECT,
@@ -987,8 +1077,13 @@ fn refresh_bar_state() {
     let bat = query_battery_info();
     let clock = format_clock_with_cfg(&bar_cfg);
     let ai_control = load_control_state(&default_ai_dir());
+    let mut should_poll_slow = false;
     if let Some(lock) = BAR_STATE.get() {
         if let Ok(mut st) = lock.lock() {
+            st.refresh_ticks = st.refresh_ticks.wrapping_add(1);
+            if st.refresh_ticks == 1 || st.refresh_ticks % 20 == 0 {
+                should_poll_slow = true;
+            }
             let d_idle = idle.saturating_sub(st.prev_idle);
             let d_tot = tot.saturating_sub(st.prev_total);
             if d_tot > 0 {
@@ -1011,6 +1106,16 @@ fn refresh_bar_state() {
             st.ram_pct = pct;
             st.clock = clock;
             st.ai_control = ai_control;
+        }
+    }
+    if should_poll_slow {
+        let ts_up = is_process_running_fast("tailscaled.exe");
+        let alert = query_bar_sec_alert();
+        if let Some(lock) = BAR_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.tailscale_up = ts_up;
+                st.sec_alert = alert;
+            }
         }
     }
 }
@@ -1066,6 +1171,8 @@ fn show_bar_settings_menu(hwnd: HWND, cx: i32, cy: i32) {
         add(4, "Edit ~/.config/obuntu/bar.json");
         add(5, "Edit ~/.config/hypr/user.conf");
         add(6, "Reload Config & Theme");
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        add(7, "Open Security Center");
         let pick = TrackPopupMenu(
             menu,
             TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
@@ -1116,6 +1223,11 @@ fn show_bar_settings_menu(hwnd: HWND, cx: i32, cy: i32) {
                 let _ = send_wm_ipc(&WmCommand::ReloadTheme { theme_id: tid });
                 refresh_bar_state();
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            7 => {
+                let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
+                    .arg("--security")
+                    .spawn();
             }
             _ => {}
         }
@@ -1202,6 +1314,8 @@ unsafe extern "system" fn topbar_wnd_proc(
                         action = Some(94u8);
                     } else if point_in_rect(x, y, &st.vol_box) {
                         action = Some(95u8);
+                    } else if point_in_rect(x, y, &st.net_box) || point_in_rect(x, y, &st.sec_box) {
+                        action = Some(97u8);
                     } else if point_in_rect(x, y, &st.bat_box) || point_in_rect(x, y, &st.power_box) {
                         action = Some(96u8);
                     } else {
@@ -1272,6 +1386,11 @@ unsafe extern "system" fn topbar_wnd_proc(
                 Some(96) => {
                     let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
                         .arg("--power")
+                        .spawn();
+                }
+                Some(97) => {
+                    let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
+                        .arg("--security")
                         .spawn();
                 }
                 Some(ws) => {
@@ -1469,35 +1588,64 @@ unsafe extern "system" fn topbar_wnd_proc(
                         st.bat_box = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     }
 
-                    // 3. Volume icon (click = mute, wheel = +-5%)
+                    // 3. Flush monochrome Wi-Fi/Network icon + green Tailscale dot (exact TopBar.qml)
+                    let net_w = if st.tailscale_up { 22 } else { 16 };
+                    let net_rc = RECT { left: rx - net_w, top: 0, right: rx, bottom: h - 1 };
+                    st.net_box = net_rc;
+                    let nhov = point_in_rect(st.hover_x, st.hover_y, &net_rc);
+                    draw_wifi_icon(
+                        hdc,
+                        net_rc.left + 7,
+                        h / 2,
+                        if nhov { &c.cyan } else { &c.fg },
+                        st.tailscale_up,
+                        &c.green,
+                    );
+                    rx -= net_w + 10;
+
+                    // 4. Volume icon (click = mute, wheel = +-5%)
                     let vol_rc = RECT { left: rx - 16, top: 0, right: rx, bottom: h - 1 };
                     st.vol_box = vol_rc;
                     let vhov = point_in_rect(st.hover_x, st.hover_y, &vol_rc);
                     draw_volume_icon(hdc, rx - 14, h / 2, if vhov { &c.cyan } else { &c.fg });
                     rx -= 26;
 
-                    // 4. Performance: single clean CPU% (or RAM% in red when >= 85%, exact TopBar.qml)
+                    // 5. Performance: vector microchip icon + single % (NO "CPU " text — exact TopBar.qml!)
                     let mem_tight = st.ram_pct >= 85;
                     let cpu_tight = st.cpu_pct >= 90;
-                    let perf_txt = if mem_tight {
-                        format!("RAM {}%", st.ram_pct)
+                    let perf_num = if mem_tight {
+                        format!("{}%", st.ram_pct)
                     } else {
-                        format!("CPU {}%", st.cpu_pct)
+                        format!("{}%", st.cpu_pct)
                     };
-                    let perf_w = (perf_txt.len() as i32 * 7 + 4).max(46);
+                    let perf_col = if mem_tight || cpu_tight { &c.red } else { &c.muted };
+                    let perf_w = (perf_num.len() as i32 * 7 + 20).max(40);
                     let perf_rc = RECT { left: rx - perf_w, top: 0, right: rx, bottom: h - 1 };
                     st.perf_box = perf_rc;
+                    draw_cpu_icon(hdc, perf_rc.left + 7, h / 2, perf_col, &c.bg);
                     SelectObject(hdc, font_mono as _);
-                    SetTextColor(
-                        hdc,
-                        hex_to_colorref(if mem_tight || cpu_tight { &c.red } else { &c.muted }),
-                    );
-                    let pfw = to_wide(&perf_txt);
-                    let mut pfd = perf_rc;
+                    SetTextColor(hdc, hex_to_colorref(perf_col));
+                    let pfw = to_wide(&perf_num);
+                    let mut pfd = RECT { left: perf_rc.left + 16, top: 0, right: perf_rc.right, bottom: h - 1 };
                     DrawTextW(hdc, pfw.as_ptr(), -1, &mut pfd, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     rx -= perf_w + 12;
 
-                    // 5. AI Sparkle `✦` (muted when idle, cyan when active — exact TopBar.qml)
+                    // 6. Silent-until-needed Security Alert dot (`● restart` / `● sec`, exact TopBar.qml)
+                    if let Some(alert_txt) = st.sec_alert.clone() {
+                        let aw = (alert_txt.len() as i32 * 7 + 8).max(48);
+                        let arc = RECT { left: rx - aw, top: 0, right: rx, bottom: h - 1 };
+                        st.sec_box = arc;
+                        SelectObject(hdc, font_mono_b as _);
+                        SetTextColor(hdc, hex_to_colorref(&c.yellow));
+                        let aw_w = to_wide(&alert_txt);
+                        let mut ad = arc;
+                        DrawTextW(hdc, aw_w.as_ptr(), -1, &mut ad, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                        rx -= aw + 12;
+                    } else {
+                        st.sec_box = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    }
+
+                    // 7. AI Sparkle `✦` (muted when idle, cyan when active — exact TopBar.qml)
                     let ai_rc = RECT { left: rx - 16, top: 0, right: rx, bottom: h - 1 };
                     st.ai_box = ai_rc;
                     let aihov = point_in_rect(st.hover_x, st.hover_y, &ai_rc);
@@ -1626,6 +1774,9 @@ pub fn run_topbar() -> Result<(), String> {
         ram_pct: pct,
         clock: format_clock_with_cfg(&bar_cfg),
         ai_control: load_control_state(&default_ai_dir()),
+        tailscale_up: false,
+        sec_alert: None,
+        refresh_ticks: 0,
         hover_x: -1,
         hover_y: -1,
         ws_hitboxes: Vec::new(),
@@ -1633,8 +1784,10 @@ pub fn run_topbar() -> Result<(), String> {
         menu_box: zero_rc,
         close_win_box: zero_rc,
         pilot_box: zero_rc,
+        sec_box: zero_rc,
         ai_box: zero_rc,
         perf_box: zero_rc,
+        net_box: zero_rc,
         vol_box: zero_rc,
         bat_box: zero_rc,
         power_box: zero_rc,
@@ -1839,6 +1992,11 @@ fn execute_palette_action(action: &PaletteAction) {
             "power" => {
                 let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
                     .arg("--power")
+                    .spawn();
+            }
+            "security_center" => {
+                let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
+                    .arg("--security")
                     .spawn();
             }
             "ai_control" => {

@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod security_center;
+#[cfg(windows)]
 mod setup_app;
 #[cfg(windows)]
 mod snip;
@@ -21,6 +23,8 @@ fn main() {
         win_shell::enable_dpi_awareness();
         let res = if args.iter().any(|a| a == "--supervisor") {
             win_shell::run_supervisor()
+        } else if args.iter().any(|a| a == "--security") {
+            security_center::run_security_center_popup()
         } else if args.iter().any(|a| a == "--setup") {
             setup_app::run_setup_app()
         } else if args.iter().any(|a| a == "--snip") {
