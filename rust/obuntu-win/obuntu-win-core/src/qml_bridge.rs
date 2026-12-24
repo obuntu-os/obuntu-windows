@@ -198,3 +198,55 @@ pub fn build_netinfo_active_json(net: &NetworkStatus) -> Value {
         "tailscale_ip": net.tailscale_ip
     })
 }
+
+/// Formats `QuickPanel.qml:1367` cooling/power JSON contract (`obuntu-cooling status --json`).
+pub fn build_cooling_qml_json(active_scheme: &str) -> Value {
+    let mode = match active_scheme.to_ascii_lowercase().as_str() {
+        "saver" | "quiet" | "power-saver" => "quiet",
+        "performance" | "high" => "performance",
+        _ => "balanced",
+    };
+    json!({
+        "mode": mode,
+        "supported": true,
+        "modes": ["quiet", "balanced", "performance"],
+        "backend": "windows-powercfg"
+    })
+}
+
+/// Formats `QuickPanel.qml:234` PulseAudio JSON sinks array (`pactl -f json list sinks`)
+/// backed by Win32 Core Audio `IAudioEndpointVolume`.
+pub fn build_pactl_sinks_json(audio: &AudioStatus) -> Value {
+    let pct = audio.volume_pct.min(100);
+    let raw_vol = ((pct as u32) * 65536) / 100;
+    json!([
+        {
+            "index": 0,
+            "name": "windows.default.render",
+            "description": "Default Windows Audio Output",
+            "state": "RUNNING",
+            "mute": audio.muted,
+            "active_port": "analog-output",
+            "ports": [
+                {
+                    "name": "analog-output",
+                    "description": "Default Windows Audio Output",
+                    "availability": "available"
+                }
+            ],
+            "volume": {
+                "front-left": { "value": raw_vol, "value_percent": format!("{pct}%") },
+                "front-right": { "value": raw_vol, "value_percent": format!("{pct}%") }
+            }
+        }
+    ])
+}
+
+/// Maps Windows power scheme name to Linux `powerprofilesctl` profile name.
+pub fn map_scheme_to_powerprofilesctl(active_scheme: &str) -> &'static str {
+    match active_scheme.to_ascii_lowercase().as_str() {
+        "saver" | "quiet" | "power-saver" => "power-saver",
+        "performance" | "high" => "performance",
+        _ => "balanced",
+    }
+}

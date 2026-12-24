@@ -8,15 +8,20 @@
 //! native Rust Win32 APIs (<2 ms, zero WSL2, zero PowerShell bloat).
 
 use crate::{win_ops, win_phase4, win_sys};
-use obuntu_win_core::ipc::{WmCommand, WmResponse};
-use obuntu_win_core::obuntu_config::{obuntu_config_dir, DockSettings};
+use obuntu_win_core::ipc::{decode_line, encode_line, WmCommand, WmResponse};
+use obuntu_win_core::obuntu_config::{obuntu_config_dir, AppearanceConfig, BarConfig, DockSettings};
 use obuntu_win_core::qml_bridge::{
-    build_display_qml_json, build_malware_qml_json, build_netinfo_active_json,
-    build_secureboot_qml_json, escape_nmcli_terse, format_brightnessctl_machine,
-    format_wpctl_volume, parse_netsh_wifi_scan, parse_windows_ping_ms, parse_wpctl_volume_target,
+    build_cooling_qml_json, build_display_qml_json, build_malware_qml_json,
+    build_netinfo_active_json, build_pactl_sinks_json, build_secureboot_qml_json,
+    escape_nmcli_terse, format_brightnessctl_machine, format_wpctl_volume,
+    map_scheme_to_powerprofilesctl, parse_netsh_wifi_scan, parse_windows_ping_ms,
+    parse_wpctl_volume_target,
 };
-use obuntu_win_core::subsystems::NotifyUrgency;
+use obuntu_win_core::subsystems::{
+    ClipPipeRequest, ClipPipeResponse, NotifyUrgency, CLIPBOARD_PIPE_NAME,
+};
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows_sys::Win32::System::DataExchange::{
@@ -98,6 +103,17 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "obuntu-theme-set" => Some(handle_obuntu_theme_set(args)),
         "obuntu-mem" => Some(handle_obuntu_mem()),
         "pkill" => Some(handle_pkill(args)),
+        "obuntu-menu" => Some(handle_obuntu_menu(args)),
+        "obuntu-cooling" => Some(handle_obuntu_cooling(args)),
+        "obuntu-wallpaper" => Some(handle_obuntu_wallpaper(args)),
+        "obuntu-bar" => Some(handle_obuntu_bar(args)),
+        "obuntu-titlebars" => Some(handle_obuntu_titlebars(args)),
+        "obuntu-font" => Some(handle_obuntu_font(args)),
+        "obuntu-expose" => Some(handle_obuntu_expose()),
+        "obuntu-app" => Some(handle_obuntu_app(args)),
+        "cliphist" => Some(handle_cliphist(args)),
+        "pactl" => Some(handle_pactl(args)),
+        "powerprofilesctl" => Some(handle_powerprofilesctl(args)),
         _ => None,
     }
 }
@@ -582,4 +598,353 @@ fn handle_pkill(args: &[String]) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     Ok(())
+}
+
+fn obuntu_shell_exe() -> std::path::PathBuf {
+    let bin = obuntu_win_core::theme::default_state_root().join("bin");
+    let cand = bin.join("obuntu-win-shell.exe");
+    if cand.is_file() {
+        cand
+    } else {
+        std::path::PathBuf::from("obuntu-win-shell.exe")
+    }
+}
+
+fn handle_obuntu_menu(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let shell = obuntu_shell_exe();
+    match sub.to_ascii_lowercase().as_str() {
+        "system" | "power" => {
+            let _ = spawn_gui_detached(&shell, &["--power"]);
+        }
+        "setup" | "settings" => {
+            let _ = spawn_gui_detached(&shell, &["--setup"]);
+        }
+        "trigger.capture" | "capture" => {
+            let _ = spawn_gui_detached(&shell, &["--snip"]);
+        }
+        _ => {
+            let _ = spawn_gui_detached(&shell, &["--palette"]);
+        }
+    }
+    Ok(())
+}
+
+fn handle_obuntu_cooling(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    if sub == "set" {
+        let mode = args.get(1).map(String::as_str).unwrap_or("balanced");
+        let scheme = match mode.to_ascii_lowercase().as_str() {
+            "quiet" | "saver" | "low" => "saver",
+            "performance" | "perf" | "high" => "performance",
+            _ => "balanced",
+        };
+        let _ = win_sys::set_power_scheme(scheme);
+    }
+    let st = win_sys::query_power_status();
+    println!("{}", build_cooling_qml_json(&st.active_scheme));
+    Ok(())
+}
+
+fn handle_obuntu_wallpaper(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let wp_dir = obuntu_win_core::theme::default_state_root().join("wallpapers");
+    match sub {
+        "set" => {
+            if let Some(path) = args.get(1) {
+                let _ = win_ops::reg_set_sz(r"HKCU\Control Panel\Desktop", "Wallpaper", path);
+                let wp_w: Vec<u16> = std::ffi::OsStr::new(path)
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                        0x0014,
+                        0,
+                        wp_w.as_ptr() as *mut _,
+                        0x0001 | 0x0002,
+                    );
+                }
+            }
+            Ok(())
+        }
+        "theme" => {
+            let cur = obuntu_win_core::theme::default_state_root().join("current");
+            let theme = obuntu_win_core::theme::load_active_theme(Some(&cur));
+            win_ops::install_obuntu_wallpapers_and_fonts(&theme.id, false, false, false);
+            Ok(())
+        }
+        _ => {
+            let mut items = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&wp_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("wallpaper")
+                            .to_string();
+                        items.push(serde_json::json!({
+                            "kind": "image",
+                            "name": name,
+                            "path": p.display().to_string(),
+                        }));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()));
+            Ok(())
+        }
+    }
+}
+
+fn handle_obuntu_bar(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("get");
+    let mut cfg = BarConfig::load();
+    if sub == "set" {
+        if let (Some(k), Some(v)) = (args.get(1), args.get(2)) {
+            match k.as_str() {
+                "visible" => cfg.visible = v == "true" || v == "1",
+                "autohide" => cfg.autohide = v == "true" || v == "1",
+                "clock" => cfg.clock = v.clone(),
+                "date" => cfg.date = v.clone(),
+                "seconds" => cfg.seconds = v == "true" || v == "1",
+                _ => {}
+            }
+            let _ = std::fs::create_dir_all(obuntu_config_dir());
+            let _ = std::fs::write(
+                obuntu_config_dir().join("bar.json"),
+                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            );
+        }
+    }
+    println!("{}", serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into()));
+    Ok(())
+}
+
+fn handle_obuntu_titlebars(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("get");
+    let p = obuntu_config_dir().join("titlebars.json");
+    let mut obj: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            let mut m = serde_json::Map::new();
+            m.insert("enabled".into(), serde_json::Value::Bool(true));
+            m.insert("dark".into(), serde_json::Value::Bool(true));
+            m
+        });
+    if sub == "set" {
+        if let (Some(k), Some(v)) = (args.get(1), args.get(2)) {
+            let parsed = if v == "true" {
+                serde_json::Value::Bool(true)
+            } else if v == "false" {
+                serde_json::Value::Bool(false)
+            } else {
+                serde_json::Value::String(v.clone())
+            };
+            obj.insert(k.clone(), parsed);
+            let _ = std::fs::create_dir_all(obuntu_config_dir());
+            let _ = std::fs::write(
+                &p,
+                serde_json::to_string_pretty(&serde_json::Value::Object(obj.clone())).unwrap_or_default(),
+            );
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_else(|_| "{}".into())
+    );
+    Ok(())
+}
+
+fn handle_obuntu_font(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let p = obuntu_config_dir().join("appearance.json");
+    let mut app = AppearanceConfig::load();
+    match sub {
+        "set" => {
+            let kind = args.get(1).map(String::as_str).unwrap_or("ui");
+            if let Some(fam) = args.get(2) {
+                if kind == "mono" {
+                    app.mono_font = fam.clone();
+                } else {
+                    app.ui_font = fam.clone();
+                }
+                let _ = std::fs::create_dir_all(obuntu_config_dir());
+                let _ = std::fs::write(&p, serde_json::to_string_pretty(&app).unwrap_or_default());
+            }
+            Ok(())
+        }
+        "reset" => {
+            app = AppearanceConfig::default();
+            let _ = std::fs::create_dir_all(obuntu_config_dir());
+            let _ = std::fs::write(&p, serde_json::to_string_pretty(&app).unwrap_or_default());
+            Ok(())
+        }
+        _ => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ui": app.ui_font,
+                    "mono": app.mono_font,
+                    "families": ["Inter", "JetBrains Mono", "Segoe UI", "Cascadia Mono", "Consolas"]
+                })
+            );
+            Ok(())
+        }
+    }
+}
+
+fn handle_obuntu_expose() -> Result<(), String> {
+    let shell = obuntu_shell_exe();
+    let _ = spawn_gui_detached(&shell, &["--switcher"]);
+    Ok(())
+}
+
+fn handle_obuntu_app(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let target = args.get(1).map(String::as_str).unwrap_or("");
+    if sub == "uninstall" && !target.is_empty() {
+        let (prot, _) = obuntu_win_core::win_phase5_core::classify_installed_app(target, "");
+        if prot {
+            return Err(format!("[security-guard] refused to uninstall protected app '{target}'"));
+        }
+        let _ = Command::new("winget.exe")
+            .args(["uninstall", "--name", target, "--silent"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        return Ok(());
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "id": target,
+            "name": target,
+            "source": "windows",
+            "removable": !obuntu_win_core::win_phase5_core::classify_installed_app(target, "").0
+        })
+    );
+    Ok(())
+}
+
+fn query_clip_pipe(req: &ClipPipeRequest) -> Option<ClipPipeResponse> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+    };
+    let pipe_w: Vec<u16> = std::ffi::OsStr::new(CLIPBOARD_PIPE_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let wire = encode_line(req).ok()?;
+    let mut written = 0u32;
+    let ok_w = unsafe {
+        WriteFile(handle, wire.as_ptr(), wire.len() as u32, &mut written, std::ptr::null_mut())
+    };
+    let mut resp = None;
+    if ok_w != 0 {
+        let mut buf = vec![0u8; 65536];
+        let mut read_n = 0u32;
+        let ok_r = unsafe {
+            ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read_n, std::ptr::null_mut())
+        };
+        if ok_r != 0 && read_n > 0 {
+            let s = String::from_utf8_lossy(&buf[..read_n as usize]);
+            resp = decode_line::<ClipPipeResponse>(&s).ok();
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    resp
+}
+
+fn handle_cliphist(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "wipe" => {
+            let _ = query_clip_pipe(&ClipPipeRequest::Wipe);
+            let _ = win32_clipboard_set("");
+            Ok(())
+        }
+        "decode" => {
+            let idx = args
+                .get(1)
+                .and_then(|s| s.split('\t').next())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Some(resp) = query_clip_pipe(&ClipPipeRequest::List) {
+                if let Some(item) = resp.entries.get(idx) {
+                    print!("{}", item.text);
+                    return Ok(());
+                }
+            }
+            print!("{}", win32_clipboard_get());
+            Ok(())
+        }
+        _ => {
+            if let Some(resp) = query_clip_pipe(&ClipPipeRequest::List) {
+                for (i, e) in resp.entries.iter().enumerate() {
+                    println!("{i}\t{}", e.redacted_preview);
+                }
+            } else {
+                let cur = win32_clipboard_get();
+                if !cur.is_empty() {
+                    println!("0\t{}", cur.replace(['\r', '\n'], " ").chars().take(160).collect::<String>());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_pactl(args: &[String]) -> Result<(), String> {
+    let joined = args.join(" ").to_ascii_lowercase();
+    if joined.contains("list sinks") {
+        let st = win_sys::query_audio_status();
+        println!("{}", build_pactl_sinks_json(&st));
+    }
+    Ok(())
+}
+
+fn handle_powerprofilesctl(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("get");
+    match sub {
+        "set" => {
+            let p = args.get(1).map(String::as_str).unwrap_or("balanced");
+            let scheme = match p {
+                "power-saver" | "saver" => "saver",
+                "performance" => "performance",
+                _ => "balanced",
+            };
+            let _ = win_sys::set_power_scheme(scheme);
+            Ok(())
+        }
+        "list" => {
+            let cur = map_scheme_to_powerprofilesctl(&win_sys::query_power_status().active_scheme);
+            for prof in ["performance", "balanced", "power-saver"] {
+                println!("{} {prof}:", if prof == cur { "*" } else { " " });
+            }
+            Ok(())
+        }
+        _ => {
+            let st = win_sys::query_power_status();
+            println!("{}", map_scheme_to_powerprofilesctl(&st.active_scheme));
+            Ok(())
+        }
+    }
 }

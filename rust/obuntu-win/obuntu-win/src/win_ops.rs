@@ -1839,6 +1839,29 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             let _ = Command::new("powercfg.exe")
                 .args(["/setactive", "SCHEME_CURRENT"])
                 .output();
+            // Interactive foreground responsiveness & zero artificial menu/focus lag (Microsoft official desktop knobs)
+            let _ = reg_set_dword(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl",
+                "Win32PrioritySeparation",
+                0x26, // Short, Variable, High Foreground Boost
+            );
+            let _ = reg_set_sz(r"HKCU\Control Panel\Desktop", "MenuShowDelay", "0");
+            let _ = reg_set_dword(r"HKCU\Control Panel\Desktop", "ForegroundLockTimeout", 0);
+            let _ = reg_set_dword(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+                "SystemResponsiveness",
+                10,
+            );
+            let _ = reg_set_dword(
+                r"HKLM\SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+                "AllowGameDVR",
+                0,
+            );
+            let _ = reg_set_dword(
+                r"HKCU\System\GameConfigStore",
+                "GameDVR_FSEBehaviorMode",
+                2,
+            );
             let mm_key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             let _ = reg_set_dword(mm_key, "LargeSystemCache", 0);
             let _ = reg_set_dword(mm_key, "DisablePagingExecutive", 0);

@@ -1142,9 +1142,50 @@ SSID 2 : CafeFree
     assert_eq!(njson["dev"], "Wi-Fi");
 
     // 6. All essential Quickshell QML shims registered
-    for req in ["wl-copy", "wl-paste", "xdg-open", "wpctl", "brightnessctl", "nmcli", "notify-send", "obuntu-secureboot", "obuntu-malware", "obuntu-display", "obuntu-window"] {
+    for req in [
+        "wl-copy",
+        "wl-paste",
+        "xdg-open",
+        "wpctl",
+        "pactl",
+        "brightnessctl",
+        "nmcli",
+        "notify-send",
+        "obuntu-secureboot",
+        "obuntu-malware",
+        "obuntu-display",
+        "obuntu-window",
+        "obuntu-menu",
+        "obuntu-cooling",
+        "obuntu-wallpaper",
+        "obuntu-bar",
+        "obuntu-titlebars",
+        "obuntu-font",
+        "cliphist",
+        "powerprofilesctl",
+    ] {
         assert!(NATIVE_LINUX_SHIMS.iter().any(|(k, _)| *k == req), "missing QML shim {req}");
     }
+
+    // 7. Phase 7 cooling, pactl & powerprofilesctl helpers
+    assert_eq!(
+        crate::qml_bridge::build_cooling_qml_json("saver")["mode"],
+        "quiet"
+    );
+    assert_eq!(
+        crate::qml_bridge::build_cooling_qml_json("performance")["mode"],
+        "performance"
+    );
+    let sinks = crate::qml_bridge::build_pactl_sinks_json(&AudioStatus {
+        volume_pct: 50,
+        muted: false,
+        backend: "wasapi".into(),
+    });
+    assert_eq!(sinks[0]["volume"]["front-left"]["value_percent"], "50%");
+    assert_eq!(
+        crate::qml_bridge::map_scheme_to_powerprofilesctl("saver"),
+        "power-saver"
+    );
 }
 
 #[test]
