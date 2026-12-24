@@ -32,14 +32,14 @@ use obuntu_win_core::layout::{
 };
 use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
 use obuntu_win_core::wm_config::WmUserConfig;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, HANDLE, HWND,
     INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -64,8 +64,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    SetProcessWorkingSetSize, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, SetPriorityClass, SetProcessWorkingSetSize, SetThreadPriority,
+    HIGH_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
@@ -104,6 +105,8 @@ const WM_OBUNTU_IPC_WAKE: u32 = WM_APP + 11;
 const WM_OBUNTU_SUPER_HOTKEY: u32 = WM_APP + 12;
 const WM_OBUNTU_KEYMAP_ACTION: u32 = WM_APP + 13;
 const WM_OBUNTU_SUPER_DRAG_START: u32 = WM_APP + 14;
+const WM_OBUNTU_MOUSE_HOOK_ENABLE: u32 = WM_APP + 15;
+const WM_OBUNTU_MOUSE_HOOK_DISABLE: u32 = WM_APP + 16;
 
 /// Unique extra-info marker so our own Start-menu-suppression dummy key never recurses.
 const OBUNTU_INJECTED_EXTRA: usize = 0x4F42_554E;
@@ -136,6 +139,26 @@ static MOUSE_DRAG_WIN_H: AtomicI32 = AtomicI32::new(0);
 // Live mouse-drag Aero Snap preview state (drives SnapOverlay.qml over \\.\pipe\obuntu-qs-ipc)
 static ACTIVE_DRAG_HWND: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_SNAP_ZONE: OnceLock<Mutex<Option<(String, Rect)>>> = OnceLock::new();
+/// Zero-wakeup Condvar signaling the snap preview worker ONLY while a window drag is active.
+static SNAP_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+/// Coalesces bursts of WinEvents into a single `WM_OBUNTU_REAPPLY` message (0 wasted DWM passes).
+static REAPPLY_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn notify_snap_drag(hwnd_id: u64) {
+    ACTIVE_DRAG_HWND.store(hwnd_id, Ordering::Release);
+    if let Some((mtx, cv)) = SNAP_WAKE.get() {
+        if let Ok(mut g) = mtx.lock() {
+            *g = hwnd_id;
+            cv.notify_one();
+        }
+    }
+}
+
+fn post_coalesced_reapply(tid: u32) {
+    if !REAPPLY_PENDING.swap(true, Ordering::AcqRel) {
+        unsafe { PostThreadMessageW(tid, WM_OBUNTU_REAPPLY, 0, 0) };
+    }
+}
 
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -255,8 +278,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
         if vk == VK_LWIN || vk == VK_RWIN {
             if is_down {
-                if !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed) {
+                let was_up = !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed);
+                if was_up {
                     SUPER_COMBO_FIRED.store(false, Ordering::Relaxed);
+                    // Install WH_MOUSE_LL on-demand ONLY while Win is held (0 kernel overhead at idle!)
+                    let htid = HOOK_THREAD_ID.load(Ordering::Relaxed);
+                    if htid != 0 {
+                        PostThreadMessageW(htid, WM_OBUNTU_MOUSE_HOOK_ENABLE, 0, 0);
+                    }
                 }
                 LWIN_DOWN_TIME.store(info.time, Ordering::Relaxed);
                 if vk == VK_LWIN {
@@ -273,6 +302,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 if !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed) {
                     if SUPER_COMBO_FIRED.swap(false, Ordering::Relaxed) {
                         suppress_start_menu_tap();
+                    }
+                    if MOUSE_DRAG_MODE.load(Ordering::Relaxed) == 0 {
+                        let htid = HOOK_THREAD_ID.load(Ordering::Relaxed);
+                        if htid != 0 {
+                            PostThreadMessageW(htid, WM_OBUNTU_MOUSE_HOOK_DISABLE, 0, 0);
+                        }
                     }
                 }
             }
@@ -468,6 +503,12 @@ unsafe extern "system" fn low_level_mouse_proc(
             } else if (mode == 1 && msg == WM_LBUTTONUP) || (mode == 2 && msg == WM_RBUTTONUP) {
                 MOUSE_DRAG_MODE.store(0, Ordering::Relaxed);
                 MOUSE_DRAG_HWND.store(0, Ordering::Relaxed);
+                if !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed) {
+                    let htid = HOOK_THREAD_ID.load(Ordering::Relaxed);
+                    if htid != 0 {
+                        PostThreadMessageW(htid, WM_OBUNTU_MOUSE_HOOK_DISABLE, 0, 0);
+                    }
+                }
                 return 1;
             }
         }
@@ -999,24 +1040,79 @@ unsafe fn adjust_for_dwm_frame(hwnd: HWND, rect: Rect) -> Rect {
     rect
 }
 
+/// Per-window diff cache so `execute_layout_plan` skips redundant DWM ALPC roundtrips,
+/// `ShowWindowAsync`, and `DeferWindowPos` calls when nothing changed for a window.
+#[derive(Default)]
+struct LayoutApplyCache {
+    cloaked: HashMap<u64, bool>,
+    rects: HashMap<u64, Rect>,
+    styled: HashMap<u64, (bool, String, i32)>,
+    topmost: HashSet<u64>,
+}
+
+static APPLY_CACHE: OnceLock<Mutex<LayoutApplyCache>> = OnceLock::new();
+
+fn invalidate_apply_cache() {
+    if let Some(m) = APPLY_CACHE.get() {
+        if let Ok(mut c) = m.lock() {
+            c.cloaked.clear();
+            c.rects.clear();
+            c.styled.clear();
+            c.topmost.clear();
+        }
+    }
+}
+
 fn execute_layout_plan(plan: LayoutPlan) {
     IS_APPLYING.store(true, Ordering::SeqCst);
+    let cache_mtx = APPLY_CACHE.get_or_init(|| Mutex::new(LayoutApplyCache::default()));
+    let mut cache = cache_mtx.lock().unwrap_or_else(|e| e.into_inner());
 
-    for hidden_id in &plan.hidden_ids {
-        set_window_cloaked(id_to_hwnd(*hidden_id), true);
+    // Prune closed HWNDs from diff cache
+    cache.cloaked.retain(|&id, _| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
+    cache.rects.retain(|&id, _| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
+    cache.styled.retain(|&id, _| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
+    cache.topmost.retain(|&id| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
+
+    let mut uncloaked_now: HashSet<u64> = HashSet::new();
+
+    for &hidden_id in &plan.hidden_ids {
+        if cache.cloaked.get(&hidden_id) != Some(&true) {
+            set_window_cloaked(id_to_hwnd(hidden_id), true);
+            cache.cloaked.insert(hidden_id, true);
+        }
     }
     // Keep minimized windows strictly cloaked + hidden (Obuntu `special:minimized`, zero Win95 bottom-left stub!)
-    for min_id in &plan.minimized_ids {
-        set_window_cloaked(id_to_hwnd(*min_id), true);
+    for &min_id in &plan.minimized_ids {
+        if cache.cloaked.get(&min_id) != Some(&true) {
+            set_window_cloaked(id_to_hwnd(min_id), true);
+            cache.cloaked.insert(min_id, true);
+        }
     }
-    for active_id in &plan.active_ids {
-        set_window_cloaked(id_to_hwnd(*active_id), false);
+    for &active_id in &plan.active_ids {
+        if cache.cloaked.get(&active_id) != Some(&false) {
+            set_window_cloaked(id_to_hwnd(active_id), false);
+            cache.cloaked.insert(active_id, false);
+            uncloaked_now.insert(active_id);
+        }
     }
 
-    if !plan.placements.is_empty() {
+    // Only move/resize windows whose target rect actually changed (or that just appeared)
+    let dirty_placements: Vec<(u64, Rect)> = plan
+        .placements
+        .iter()
+        .copied()
+        .filter(|&(id, raw_rect)| {
+            uncloaked_now.contains(&id)
+                || cache.rects.get(&id) != Some(&raw_rect)
+                || unsafe { IsIconic(id_to_hwnd(id)) != 0 }
+        })
+        .collect();
+
+    if !dirty_placements.is_empty() {
         unsafe {
-            let mut hdwp = BeginDeferWindowPos(plan.placements.len() as i32);
-            for &(id, raw_rect) in &plan.placements {
+            let mut hdwp = BeginDeferWindowPos(dirty_placements.len() as i32);
+            for &(id, raw_rect) in &dirty_placements {
                 let hwnd = id_to_hwnd(id);
                 if IsIconic(hwnd) != 0 {
                     ShowWindowAsync(hwnd, SW_RESTORE);
@@ -1045,6 +1141,7 @@ fn execute_layout_plan(plan: LayoutPlan) {
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
+                cache.rects.insert(id, raw_rect);
             }
             if !hdwp.is_null() {
                 EndDeferWindowPos(hdwp);
@@ -1052,14 +1149,29 @@ fn execute_layout_plan(plan: LayoutPlan) {
         }
     }
 
-    for id in &plan.active_ids {
-        let hwnd = id_to_hwnd(*id);
-        style_window_dwm(hwnd, &plan.theme, plan.focused == Some(*id), plan.rounding);
-        if plan.pinned_ids.contains(id) {
+    // Only call DwmSetWindowAttribute when focus, theme, or rounding actually changed!
+    for &id in &plan.active_ids {
+        let is_focused = plan.focused == Some(id);
+        let needs_style = match cache.styled.get(&id) {
+            Some((prev_f, prev_t, prev_r)) => {
+                *prev_f != is_focused || *prev_t != plan.theme.id || *prev_r != plan.rounding
+            }
+            None => true,
+        };
+        let hwnd = id_to_hwnd(id);
+        if needs_style || uncloaked_now.contains(&id) {
+            style_window_dwm(hwnd, &plan.theme, is_focused, plan.rounding);
+            cache
+                .styled
+                .insert(id, (is_focused, plan.theme.id.clone(), plan.rounding));
+        }
+        if plan.pinned_ids.contains(&id) && !cache.topmost.contains(&id) {
             set_window_topmost(hwnd, true);
+            cache.topmost.insert(id);
         }
     }
 
+    drop(cache);
     IS_APPLYING.store(false, Ordering::SeqCst);
 }
 
@@ -1073,6 +1185,7 @@ fn apply_layout() {
 }
 
 fn uncloak_all() {
+    invalidate_apply_cache();
     let (all_ids, stripped): (Vec<u64>, Vec<u64>) = {
         let Some(lock) = STATE.get() else { return };
         let Ok(mut rt) = lock.lock() else { return };
@@ -1425,19 +1538,29 @@ fn sync_global_titlebars() {
     }
 }
 
-/// Off-thread Aero Snap preview poller: sleeps idle (0% CPU) when not dragging, and drives
-/// `SnapOverlay.qml` (`snapPreview show/hide`) over `\\.\pipe\obuntu-qs-ipc` during window drags.
+/// Off-thread Aero Snap preview worker: completely parked on a `Condvar` (0 wakeups/sec, 0% CPU)
+/// when not dragging, and drives `SnapOverlay.qml` (`snapPreview show/hide`) during active drags.
 fn spawn_snap_preview_worker() {
     let _ = ACTIVE_SNAP_ZONE.set(Mutex::new(None));
+    let _ = SNAP_WAKE.set((Mutex::new(0u64), Condvar::new()));
     std::thread::spawn(|| {
         let mut last_shown: Option<(String, Rect)> = None;
         loop {
-            let drag_id = ACTIVE_DRAG_HWND.load(Ordering::Relaxed);
+            let drag_id = ACTIVE_DRAG_HWND.load(Ordering::Acquire);
             if drag_id == 0 {
                 if last_shown.take().is_some() {
                     let _ = try_qs_ipc("snapPreview", "hide", &[]);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                if let Some((mtx, cv)) = SNAP_WAKE.get() {
+                    if let Ok(mut g) = mtx.lock() {
+                        while *g == 0 {
+                            g = match cv.wait(g) {
+                                Ok(guard) => guard,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                    }
+                }
                 continue;
             }
             let mut pt = POINT { x: 0, y: 0 };
@@ -1584,11 +1707,17 @@ unsafe extern "system" fn win_event_cb(
                         *g = None;
                     }
                 }
-                ACTIVE_DRAG_HWND.store(id, Ordering::Relaxed);
+                notify_snap_drag(id);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
-            ACTIVE_DRAG_HWND.store(0, Ordering::Relaxed);
+            notify_snap_drag(0);
+            // Force rect re-sync if user moved/resized a tiled window that snapped back
+            if let Some(m) = APPLY_CACHE.get() {
+                if let Ok(mut c) = m.lock() {
+                    c.rects.remove(&id);
+                }
+            }
             let pending_snap = ACTIVE_SNAP_ZONE
                 .get()
                 .and_then(|m| m.lock().ok())
@@ -1672,7 +1801,7 @@ unsafe extern "system" fn win_event_cb(
     if changed {
         let tid = rt.ui_thread_id;
         drop(rt);
-        PostThreadMessageW(tid, WM_OBUNTU_REAPPLY, 0, 0);
+        post_coalesced_reapply(tid);
     }
 }
 
@@ -2031,6 +2160,7 @@ fn handle_hotkey(hotkey_id: i32) {
             }
             HK_DESKTOP => {
                 rt.manager.show_desktop = !rt.manager.show_desktop;
+                invalidate_apply_cache();
                 need_apply = true;
             }
             HK_MINIMIZE => {
@@ -2077,6 +2207,7 @@ fn handle_hotkey(hotkey_id: i32) {
                 rt.user_cfg = WmUserConfig::load_or_create(&cur_dir);
                 rt.manager.config = rt.user_cfg.to_layout_config();
                 install_runtime_keymap(&rt.user_cfg);
+                invalidate_apply_cache();
                 need_apply = true;
             }
             HK_FOCUS_L | HK_FOCUS_AL | HK_FOCUS_R | HK_FOCUS_AR | HK_FOCUS_U | HK_FOCUS_AU
@@ -2927,7 +3058,11 @@ fn drain_pending_ipc_cmds() {
                         need_apply = true;
                     }
                 }
+                invalidate_apply_cache();
                 sync_global_titlebars();
+                unsafe {
+                    let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                }
             }
             WmCommand::ReloadTheme { theme_id } => {
                 if let Some(lock) = STATE.get() {
@@ -2943,6 +3078,7 @@ fn drain_pending_ipc_cmds() {
                         need_apply = true;
                     }
                 }
+                invalidate_apply_cache();
             }
             WmCommand::ToggleShowDesktop => {
                 if let Some(lock) = STATE.get() {
@@ -2951,6 +3087,7 @@ fn drain_pending_ipc_cmds() {
                         need_apply = true;
                     }
                 }
+                invalidate_apply_cache();
             }
             WmCommand::HotReload => {
                 if let Some(lock) = STATE.get() {
@@ -3078,6 +3215,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 pub fn run() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Elevate WM priority so hotkeys, focus switches, and tiling preempt 100%-CPU background builds!
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
 
     // Single-instance guard so duplicate WM instances never compete for hotkeys or IPC pipe
@@ -3138,27 +3277,39 @@ pub fn run() -> Result<(), String> {
 
     register_hotkeys(msg_hwnd);
     HOOK_UI_TID.store(ui_thread_id, Ordering::SeqCst);
-    // Run WH_KEYBOARD_LL + WH_MOUSE_LL on a dedicated message loop so input latency stays <5us
-    // and Windows never unhooks them even if an external window takes time to tile.
+    // Run WH_KEYBOARD_LL on a TIME_CRITICAL dedicated thread (<5us latency even at 100% CPU!)
+    // and attach WH_MOUSE_LL strictly ON-DEMAND while Win is held (0 kernel mouse hook overhead at idle!).
     std::thread::spawn(|| unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
         let hmod = GetModuleHandleW(std::ptr::null());
         let kb_hook: HHOOK =
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0);
-        let mouse_hook: HHOOK =
-            SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
-        if !kb_hook.is_null() || !mouse_hook.is_null() {
+        let mut mouse_hook: HHOOK = std::ptr::null_mut();
+        if !kb_hook.is_null() {
             let mut hmsg: MSG = std::mem::zeroed();
             while GetMessageW(&mut hmsg, std::ptr::null_mut(), 0, 0) > 0 {
+                if hmsg.message == WM_OBUNTU_MOUSE_HOOK_ENABLE {
+                    if mouse_hook.is_null() {
+                        mouse_hook =
+                            SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0);
+                    }
+                    continue;
+                }
+                if hmsg.message == WM_OBUNTU_MOUSE_HOOK_DISABLE {
+                    if !mouse_hook.is_null() {
+                        UnhookWindowsHookEx(mouse_hook);
+                        mouse_hook = std::ptr::null_mut();
+                    }
+                    continue;
+                }
                 if hmsg.message == WM_QUIT {
                     break;
                 }
                 TranslateMessage(&hmsg);
                 DispatchMessageW(&hmsg);
             }
-            if !kb_hook.is_null() {
-                UnhookWindowsHookEx(kb_hook);
-            }
+            UnhookWindowsHookEx(kb_hook);
             if !mouse_hook.is_null() {
                 UnhookWindowsHookEx(mouse_hook);
             }
@@ -3246,6 +3397,7 @@ pub fn run() -> Result<(), String> {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         if msg.message == WM_OBUNTU_REAPPLY {
+            REAPPLY_PENDING.store(false, Ordering::Release);
             apply_layout();
             continue;
         }

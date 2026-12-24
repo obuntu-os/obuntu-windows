@@ -40,8 +40,8 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, FILETIME, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -62,7 +62,8 @@ use windows_sys::Win32::System::DataExchange::{
     RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -403,7 +404,7 @@ fn sibling_exe(name: &str) -> PathBuf {
 fn send_wm_ipc(cmd: &WmCommand) -> Option<WmResponse> {
     let pipe_w = to_wide(WM_PIPE_NAME);
     let mut handle = INVALID_HANDLE_VALUE;
-    for _ in 0..5 {
+    for _ in 0..3 {
         handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
@@ -418,7 +419,11 @@ fn send_wm_ipc(cmd: &WmCommand) -> Option<WmResponse> {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             break;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+            unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 40) };
+        } else {
+            return None;
+        }
     }
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return None;
@@ -2633,18 +2638,32 @@ pub fn run_supervisor() -> Result<(), String> {
         spawn_clipboard_listener_thread();
     }
 
-    // Trim supervisor working set right after startup
+    // Elevate supervisor + spawned shell priority so desktop UI stays responsive under 100% CPU builds
+    const ABOVE_NORMAL_PRIORITY_CLASS_VAL: u32 = 0x0000_8000;
     unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetPriorityClass(
+            GetCurrentProcess(),
+            ABOVE_NORMAL_PRIORITY_CLASS_VAL,
+        );
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 
+    let spawn_quickshell = |exe: &Path, qml: &Path| -> Option<std::process::Child> {
+        let mut c = Command::new(exe);
+        c.args(["-p", &qml.display().to_string()])
+            .creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS_VAL);
+        // Prefer hardware Direct3D 11 RHI on Windows GPUs unless explicitly overridden
+        if std::env::var_os("QSG_RHI_BACKEND").is_none() {
+            c.env("QSG_RHI_BACKEND", "d3d11");
+        }
+        c.spawn().ok()
+    };
+
+    let mut use_real_quickshell = use_real_quickshell;
+    let mut qs_crashes: Vec<Instant> = Vec::new();
     let mut wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
     let mut qs_child = if use_real_quickshell {
-        Command::new(&qs_exe)
-            .args(["-p", &qs_shell_qml.display().to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok()
+        spawn_quickshell(&qs_exe, &qs_shell_qml)
     } else {
         None
     };
@@ -2688,11 +2707,7 @@ pub fn run_supervisor() -> Result<(), String> {
                 let latest_shell = sibling_exe("obuntu-win-shell.exe");
                 wp_child = Command::new(&latest_shell).arg("--wallpaper").spawn().ok();
                 if use_real_quickshell {
-                    qs_child = Command::new(&qs_exe)
-                        .args(["-p", &qs_shell_qml.display().to_string()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                        .ok();
+                    qs_child = spawn_quickshell(&qs_exe, &qs_shell_qml);
                 } else {
                     bar_child = Command::new(&latest_shell).spawn().ok();
                     dock_child = Command::new(&latest_shell).arg("--dock").spawn().ok();
@@ -2707,7 +2722,7 @@ pub fn run_supervisor() -> Result<(), String> {
                     }
                 }
             }
-            // Keep Wallpaper + Real Quickshell (or GDI fallback) alive even if accidentally closed
+            // Keep Wallpaper + Real Quickshell (or GDI fallback) alive without tight crash-loops!
             if let Some(ref mut w) = wp_child {
                 if matches!(w.try_wait(), Ok(Some(_))) {
                     wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
@@ -2716,20 +2731,24 @@ pub fn run_supervisor() -> Result<(), String> {
                 wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
             }
             if use_real_quickshell {
-                if let Some(ref mut q) = qs_child {
-                    if matches!(q.try_wait(), Ok(Some(_))) {
-                        qs_child = Command::new(&qs_exe)
-                            .args(["-p", &qs_shell_qml.display().to_string()])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn()
-                            .ok();
+                let qs_exited = match qs_child {
+                    Some(ref mut q) => matches!(q.try_wait(), Ok(Some(_))),
+                    None => true,
+                };
+                if qs_exited {
+                    let now = Instant::now();
+                    qs_crashes.retain(|t| now.duration_since(*t) < Duration::from_secs(20));
+                    qs_crashes.push(now);
+                    if qs_crashes.len() >= 3 {
+                        // Prevent CPU-burning Quickshell crash loop -> drop seamlessly to ultra-lightweight native GDI TopBar + Dock (~3 MB RAM, 0% GPU)
+                        use_real_quickshell = false;
+                        qs_child = None;
+                        bar_child = Command::new(&shell_exe).spawn().ok();
+                        dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        qs_child = spawn_quickshell(&qs_exe, &qs_shell_qml);
                     }
-                } else {
-                    qs_child = Command::new(&qs_exe)
-                        .args(["-p", &qs_shell_qml.display().to_string()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                        .ok();
                 }
             } else {
                 if let Some(ref mut b) = bar_child {
@@ -2750,7 +2769,13 @@ pub fn run_supervisor() -> Result<(), String> {
 
             match wm_child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
-                Ok(None) => std::thread::sleep(Duration::from_millis(500)),
+                Ok(None) => {
+                    if !hotswap_ev.is_null() {
+                        unsafe { WaitForSingleObject(hotswap_ev, 1000) };
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1000));
+                    }
+                }
                 Err(e) => break Err(e),
             }
         };

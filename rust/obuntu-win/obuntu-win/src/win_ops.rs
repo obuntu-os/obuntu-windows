@@ -28,7 +28,10 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -3565,7 +3568,7 @@ pub fn send_local_notification(
 pub fn send_wm_ipc(cmd: &WmCommand) -> Option<WmResponse> {
     let pipe_w = to_wide(WM_PIPE_NAME);
     let mut handle = INVALID_HANDLE_VALUE;
-    for _ in 0..8 {
+    for _ in 0..3 {
         handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
@@ -3580,7 +3583,12 @@ pub fn send_wm_ipc(cmd: &WmCommand) -> Option<WmResponse> {
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             break;
         }
-        std::thread::sleep(Duration::from_millis(30));
+        // Fail immediately (<1 ms) if WM pipe does not exist; only wait via kernel WaitNamedPipeW if busy!
+        if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+            unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 40) };
+        } else {
+            return None;
+        }
     }
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return None;
