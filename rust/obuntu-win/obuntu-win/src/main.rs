@@ -9,6 +9,8 @@ mod win_linux;
 #[cfg(windows)]
 mod win_ops;
 #[cfg(windows)]
+mod win_phase4;
+#[cfg(windows)]
 mod win_sys;
 
 #[cfg(not(windows))]
@@ -37,6 +39,12 @@ USAGE:
   obuntu-win security-status [--write-state] [--json]
   obuntu-win sys status|audio|power|network [args...] [--json]
   obuntu-win bloat-audit [--json]
+  obuntu-win startup list|disable <name>|enable <name>|prune-bloat [--dry-run] [--json]
+  obuntu-win logs [errors|system|application|security] [--limit N] [--json]
+  obuntu-win display list|brightness [0..100]|night-light [on|off|deep|<K>] [--json]
+  obuntu-win netstat [--listening] [--established] [--json]
+  obuntu-win storage scan|clean|dupes [dir] [--min-mb N] [--dry-run] [--json]
+  obuntu-win service list|start|stop|disable|demand <name> [--dry-run] [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -548,6 +556,84 @@ fn main() {
                     svcs.safe_autologgers().len(),
                     priv_m.registry_policies.len()
                 );
+            }
+        }
+        "startup" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::startup_cli(&args, dry_run, as_json) {
+                    eprintln!("startup error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] startup manager (replaces Taskmgr Startup tab) runs on Windows");
+            }
+        }
+        "logs" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::logs_cli(&args, as_json) {
+                    eprintln!("logs error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] logs (fast Event Log JSON reader replacing eventvwr.msc) runs on Windows");
+            }
+        }
+        "display" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::display_cli(&args, as_json) {
+                    eprintln!("display error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] display (monitors, brightness & Kelvin Night Light) runs on Windows");
+            }
+        }
+        "netstat" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::netstat_cli(&args, as_json) {
+                    eprintln!("netstat error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] netstat (direct iphlpapi GetExtendedTcpTable replacing resmon.exe) runs on Windows");
+            }
+        }
+        "storage" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::storage_cli(&args, dry_run, as_json) {
+                    eprintln!("storage error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] storage (drive overview, cache clean & SSE4.2 dupe finder) runs on Windows");
+            }
+        }
+        "service" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_phase4::service_cli(&args, dry_run, as_json) {
+                    eprintln!("service error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] service (guarded services.msc replacement) runs on Windows");
             }
         }
         "harden" => {
