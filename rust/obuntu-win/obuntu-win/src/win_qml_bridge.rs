@@ -144,20 +144,31 @@ fn handle_xdg_open(args: &[String]) -> Result<(), String> {
     win_ops::smart_open(target)
 }
 
+fn spawn_gui_detached(exe: &std::path::Path, args: &[&str]) -> bool {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    Command::new(exe)
+        .args(args)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .is_ok()
+}
+
 fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
     let app = args.first().map(String::as_str).unwrap_or("");
     match app.to_ascii_lowercase().as_str() {
         "terminal" | "kitty" | "foot" | "alacritty" => {
-            let _ = Command::new("wt.exe")
-                .spawn()
-                .or_else(|_| Command::new("powershell.exe").spawn());
+            if !spawn_gui_detached(std::path::Path::new("wt.exe"), &[]) {
+                let _ = spawn_gui_detached(std::path::Path::new("powershell.exe"), &["-NoLogo"]);
+            }
             Ok(())
         }
         "browser" => {
             let cur = obuntu_win_core::theme::default_state_root().join("current");
             if let Some(b) = obuntu_win_core::browsers::resolve_preferred_browser(&cur) {
-                let _ = Command::new(&b.exe_path).spawn();
-                return Ok(());
+                if spawn_gui_detached(std::path::Path::new(&b.exe_path), &[]) {
+                    return Ok(());
+                }
             }
             win_ops::smart_open("https://")
         }
@@ -168,7 +179,7 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             } else {
                 bin.join("obuntu-win-files.exe")
             };
-            let _ = Command::new(exe).spawn();
+            let _ = spawn_gui_detached(&exe, &[]);
             Ok(())
         }
         "settings" => win_ops::smart_open("ms-settings:"),

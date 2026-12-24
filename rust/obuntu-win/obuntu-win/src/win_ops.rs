@@ -1802,6 +1802,43 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "AlwaysHibernateThumbnails",
                 0,
             );
+            // Apply zero-animation responsiveness LIVE (no logoff required!) while preserving ClearType fonts
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SystemParametersInfoW, ANIMATIONINFO, SPIF_SENDCHANGE, SPI_SETANIMATION,
+                    SPI_SETCLIENTAREAANIMATION, SPI_SETCOMBOBOXANIMATION,
+                    SPI_SETLISTBOXSMOOTHSCROLLING, SPI_SETMENUANIMATION, SPI_SETTOOLTIPANIMATION,
+                };
+                let mut anim = ANIMATIONINFO {
+                    cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+                    iMinAnimate: 0,
+                };
+                SystemParametersInfoW(
+                    SPI_SETANIMATION,
+                    anim.cbSize,
+                    &mut anim as *mut ANIMATIONINFO as *mut _,
+                    SPIF_SENDCHANGE,
+                );
+                for spi in [
+                    SPI_SETCLIENTAREAANIMATION,
+                    SPI_SETMENUANIMATION,
+                    SPI_SETCOMBOBOXANIMATION,
+                    SPI_SETLISTBOXSMOOTHSCROLLING,
+                    SPI_SETTOOLTIPANIMATION,
+                ] {
+                    SystemParametersInfoW(spi, 0, std::ptr::null_mut(), SPIF_SENDCHANGE);
+                }
+            }
+            // Keep Intel/AMD mobile CPUs crisp & turbo-ready on AC power (eliminates 1.8 GHz Balanced sluggishness without affecting battery)
+            let _ = Command::new("powercfg.exe")
+                .args(["/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "PERFBOOSTMODE", "2"])
+                .output();
+            let _ = Command::new("powercfg.exe")
+                .args(["/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
+                .output();
+            let _ = Command::new("powercfg.exe")
+                .args(["/setactive", "SCHEME_CURRENT"])
+                .output();
             let mm_key = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
             let _ = reg_set_dword(mm_key, "LargeSystemCache", 0);
             let _ = reg_set_dword(mm_key, "DisablePagingExecutive", 0);
