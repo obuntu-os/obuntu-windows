@@ -8,7 +8,9 @@
 use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -20,15 +22,17 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    HWND_BOTTOM, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, HWND_BOTTOM, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    WINDOWPOS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_WALLPAPER_CHECK: usize = 81;
 const MA_NOACTIVATE: isize = 3;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[repr(C)]
 struct GdiplusStartupInput {
@@ -246,6 +250,23 @@ unsafe extern "system" fn wp_wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_SETCURSOR => {
+            // Always show a crisp normal arrow cursor on the empty desktop (never inherit a stuck loading/app-starting cursor!)
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+            1
+        }
+        WM_RBUTTONUP => {
+            // Right-clicking anywhere on the empty desktop opens Obuntu's real DesktopMenu.qml (Theme, Wallpaper, Display, Dock, Settings)
+            let bin = default_state_root().join("bin");
+            let qs = bin.join("qs.exe");
+            if qs.is_file() {
+                let _ = Command::new(qs)
+                    .args(["ipc", "call", "shell", "desktopMenu"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+            0
+        }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_WALLPAPER_CHECK);
             if let Some(lock) = WP.get() {
@@ -293,6 +314,7 @@ pub fn run_wallpaper() -> Result<(), String> {
         let class_name = to_wide("ObuntuWallpaperClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wp_wnd_proc),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
             lpszClassName: class_name.as_ptr(),
             ..std::mem::zeroed()
         };
