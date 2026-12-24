@@ -45,20 +45,25 @@ class ObuntuWindowsTests(unittest.TestCase):
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/lib.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/ai_control.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/browsers.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/driver_prune.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/flea_compat.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/linux_compat.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/ntfs_index.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/obuntu_config.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/plugins.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/redact.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/replacements.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/simd_ops.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-core/src/wm_config.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-wm/src/win_wm.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-shell/src/win_shell.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win-files/src/win_gui.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_ai.rs",
+            REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_index.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_linux.rs",
             REPO_ROOT / "rust/obuntu-win/obuntu-win/src/win_ops.rs",
             REPO_ROOT / "docs/OBUNTU-WINDOWS.md",
+            REPO_ROOT / "docs/RUST-SUBSYSTEMS-AND-EXTREME-SLIM-PLAN.md",
         ]
         for path in expected:
             self.assertTrue(path.is_file(), f"Missing required file: {path}")
@@ -91,12 +96,20 @@ class ObuntuWindowsTests(unittest.TestCase):
             "bdesvc",
             "securityhealthservice",
             "trustedinstaller",
+            "clipsvc",
+            "webthreatdefsvc",
         ):
             self.assertIn(critical, protected, f"Critical service {critical} must be protected")
 
         for svc in data["services"]:
             self.assertNotIn(svc["name"].lower(), protected)
             self.assertIn(svc["target_startup"], ("Disabled", "Manual"))
+
+        prot_al = {a.lower() for a in data.get("protected_autologgers", [])}
+        self.assertIn("defenderapilogger", prot_al)
+        self.assertIn("eventlog-security", prot_al)
+        for al in data.get("safe_autologgers_disable", []):
+            self.assertNotIn(al.lower(), prot_al)
 
         waste = {p.lower() for p in data.get("ram_waste_processes_kill_in_shell_replace", [])}
         for must_kill in ("explorer", "searchhost", "widgets", "msedgewebview2", "onedrive"):

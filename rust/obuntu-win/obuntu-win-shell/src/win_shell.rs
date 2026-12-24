@@ -2818,53 +2818,106 @@ pub fn run_dock() -> Result<(), String> {
 // 5. Native Rust Performance & Process Killer Overlay (--perf, Alt+Shift+P)
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PerfSortMode {
+    Ram,
+    Name,
+    Pid,
+}
+
+impl PerfSortMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Ram => Self::Name,
+            Self::Name => Self::Pid,
+            Self::Pid => Self::Ram,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ram => "RAM",
+            Self::Name => "Name",
+            Self::Pid => "PID",
+        }
+    }
+}
+
 struct ProcRow {
     pid: u32,
     name: String,
     ws_mb: u64,
 }
 
+struct PerfSample {
+    rows: Vec<ProcRow>,
+    total_procs: usize,
+    svchost_count: usize,
+    svchost_ram_mb: u64,
+}
+
 struct PerfOverlayState {
     theme: Theme,
     rows: Vec<ProcRow>,
+    total_procs: usize,
+    svchost_count: usize,
+    svchost_ram_mb: u64,
+    sort_mode: PerfSortMode,
     selected: usize,
     status: String,
 }
 
 static PERF_STATE: OnceLock<Mutex<PerfOverlayState>> = OnceLock::new();
 
-fn sample_top_processes(limit: usize) -> Vec<ProcRow> {
+fn sample_top_processes(limit: usize, sort_mode: PerfSortMode) -> PerfSample {
     let mut rows = Vec::new();
+    let mut total_procs = 0usize;
+    let mut svchost_count = 0usize;
+    let mut svchost_bytes = 0u64;
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-        return rows;
+        return PerfSample {
+            rows,
+            total_procs,
+            svchost_count,
+            svchost_ram_mb: 0,
+        };
     }
     let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
         loop {
+            total_procs += 1;
             let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
             let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
-            let h = unsafe {
+            let mut h = unsafe {
                 OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
                     0,
                     pe.th32ProcessID,
                 )
             };
-            let ws_mb = if !h.is_null() {
+            if h.is_null() {
+                h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID) };
+            }
+            let ws_bytes = if !h.is_null() {
                 let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
                 pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-                let mb = if unsafe { GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } != 0 {
-                    (pmc.WorkingSetSize as u64) / (1024 * 1024)
+                let b = if unsafe { GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } != 0 {
+                    pmc.WorkingSetSize as u64
                 } else {
                     0
                 };
                 unsafe { CloseHandle(h) };
-                mb
+                b
             } else {
                 0
             };
+            if name.eq_ignore_ascii_case("svchost.exe") {
+                svchost_count += 1;
+                svchost_bytes += ws_bytes;
+            }
+            let ws_mb = ws_bytes / (1024 * 1024);
             if ws_mb > 0 {
                 rows.push(ProcRow {
                     pid: pe.th32ProcessID,
@@ -2878,9 +2931,23 @@ fn sample_top_processes(limit: usize) -> Vec<ProcRow> {
         }
     }
     unsafe { CloseHandle(snap) };
-    rows.sort_by(|a, b| b.ws_mb.cmp(&a.ws_mb));
+    match sort_mode {
+        PerfSortMode::Ram => rows.sort_by(|a, b| b.ws_mb.cmp(&a.ws_mb).then_with(|| a.pid.cmp(&b.pid))),
+        PerfSortMode::Name => rows.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| b.ws_mb.cmp(&a.ws_mb))
+        }),
+        PerfSortMode::Pid => rows.sort_by(|a, b| a.pid.cmp(&b.pid)),
+    }
     rows.truncate(limit);
-    rows
+    PerfSample {
+        rows,
+        total_procs,
+        svchost_count,
+        svchost_ram_mb: svchost_bytes / (1024 * 1024),
+    }
 }
 
 unsafe extern "system" fn perf_wnd_proc(
@@ -2922,20 +2989,43 @@ unsafe extern "system" fn perf_wnd_proc(
                                         format!("Access denied terminating {name}")
                                     };
                                 }
-                                st.rows = sample_top_processes(12);
+                                let s = sample_top_processes(14, st.sort_mode);
+                                st.rows = s.rows;
+                                st.total_procs = s.total_procs;
+                                st.svchost_count = s.svchost_count;
+                                st.svchost_ram_mb = s.svchost_ram_mb;
                                 st.selected = st.selected.min(st.rows.len().saturating_sub(1));
                             }
+                        }
+                        0x53 => {
+                            // S -> cycle sort mode (RAM / Name / PID)
+                            st.sort_mode = st.sort_mode.next();
+                            let s = sample_top_processes(14, st.sort_mode);
+                            st.rows = s.rows;
+                            st.total_procs = s.total_procs;
+                            st.svchost_count = s.svchost_count;
+                            st.svchost_ram_mb = s.svchost_ram_mb;
+                            st.selected = 0;
+                            st.status = format!("Sorted by {}", st.sort_mode.label());
                         }
                         0x54 => {
                             // T -> trim RAM
                             let _ = Command::new(sibling_exe("obuntu-win.exe"))
                                 .arg("trim-ram")
                                 .output();
-                            st.rows = sample_top_processes(12);
+                            let s = sample_top_processes(14, st.sort_mode);
+                            st.rows = s.rows;
+                            st.total_procs = s.total_procs;
+                            st.svchost_count = s.svchost_count;
+                            st.svchost_ram_mb = s.svchost_ram_mb;
                             st.status = "Trimmed working sets (EmptyWorkingSet)".into();
                         }
                         0x52 => {
-                            st.rows = sample_top_processes(12);
+                            let s = sample_top_processes(14, st.sort_mode);
+                            st.rows = s.rows;
+                            st.total_procs = s.total_procs;
+                            st.svchost_count = s.svchost_count;
+                            st.svchost_ram_mb = s.svchost_ram_mb;
                             st.status = "Refreshed".into();
                         }
                         _ => {}
@@ -2966,7 +3056,10 @@ unsafe extern "system" fn perf_wnd_proc(
                     let f_row = make_font(13, false);
 
                     let (used, total, pct) = query_memory_mb();
-                    let hdr = format!("Obuntu Performance — RAM {used} / {total} MB ({pct}%)");
+                    let hdr = format!(
+                        "Obuntu Task Manager — RAM {used}/{total} MB ({pct}%) · {} procs · svchost: {} ({} MB)",
+                        st.total_procs, st.svchost_count, st.svchost_ram_mb
+                    );
                     SelectObject(hdc, f_hdr as _);
                     SetTextColor(hdc, hex_to_colorref(&c.accent2));
                     let mut hrc = RECT { left: 14, top: 10, right: rc.right - 14, bottom: 34 };
@@ -2991,7 +3084,11 @@ unsafe extern "system" fn perf_wnd_proc(
 
                     let mut frc = RECT { left: 14, top: rc.bottom - 28, right: rc.right - 14, bottom: rc.bottom - 6 };
                     SetTextColor(hdc, hex_to_colorref(&c.muted));
-                    let fw = to_wide(&format!("{}  |  K/Del: Kill · T: Trim RAM · R: Refresh · Esc: Close", st.status));
+                    let fw = to_wide(&format!(
+                        "{}  |  S: Sort({}) · K/Del: Kill · T: Trim RAM · R: Refresh · Esc: Close",
+                        st.status,
+                        st.sort_mode.label()
+                    ));
                     DrawTextW(hdc, fw.as_ptr(), -1, &mut frc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     DeleteObject(f_hdr as _);
@@ -3015,13 +3112,18 @@ unsafe extern "system" fn perf_wnd_proc(
 pub fn run_perf_overlay() -> Result<(), String> {
     let cur_dir = default_state_root().join("current");
     let theme = load_active_theme(Some(&cur_dir));
+    let sample = sample_top_processes(14, PerfSortMode::Ram);
     let _ = PERF_STATE.set(Mutex::new(PerfOverlayState {
         theme: theme.clone(),
-        rows: sample_top_processes(12),
+        rows: sample.rows,
+        total_procs: sample.total_procs,
+        svchost_count: sample.svchost_count,
+        svchost_ram_mb: sample.svchost_ram_mb,
+        sort_mode: PerfSortMode::Ram,
         selected: 0,
         status: "Top RAM processes".into(),
     }));
-    run_centered_popup("ObuntuPerfClass", "Obuntu Performance", 560, 420, perf_wnd_proc, &theme)
+    run_centered_popup("ObuntuPerfClass", "Obuntu Task Manager", 640, 476, perf_wnd_proc, &theme)
 }
 
 // ============================================================================
@@ -4082,4 +4184,143 @@ pub fn run_ai_overlay() -> Result<(), String> {
     }));
     refresh_ai_panel();
     run_centered_popup("ObuntuAiPanelClass", "Obuntu AI Control", 560, 424, ai_panel_wnd_proc, &theme)
+}
+
+// ============================================================================
+// 11. Lightweight Non-Focus-Stealing Native OSD Toast (--osd <message>)
+//     Replaces WpnService / ShellExperienceHost volume & notification flyouts.
+// ============================================================================
+
+struct OsdState {
+    theme: Theme,
+    text: String,
+}
+
+static OSD_STATE: OnceLock<OsdState> = OnceLock::new();
+
+unsafe extern "system" fn osd_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            KillTimer(hwnd, TIMER_REFRESH);
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT { left: 0, top: 0, right: 340, bottom: 44 };
+            GetClientRect(hwnd, &mut rc);
+            if let Some(st) = OSD_STATE.get() {
+                let c = &st.theme.colors;
+                fill_round_rect_shell(hdc, &rc, 10, &c.bg, Some(&c.accent));
+                SetBkMode(hdc, TRANSPARENT as i32);
+                let font = make_font(14, true);
+                SelectObject(hdc, font as _);
+                SetTextColor(hdc, hex_to_colorref(&c.fg));
+                let mut trc = RECT {
+                    left: 14,
+                    top: 4,
+                    right: rc.right - 14,
+                    bottom: rc.bottom - 4,
+                };
+                let tw = to_wide(&st.text);
+                DrawTextW(
+                    hdc,
+                    tw.as_ptr(),
+                    -1,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                DeleteObject(font as _);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run_osd_toast(text: &str) -> Result<(), String> {
+    let cur_dir = default_state_root().join("current");
+    let theme = load_active_theme(Some(&cur_dir));
+    let _ = OSD_STATE.set(OsdState {
+        theme: theme.clone(),
+        text: text.trim().to_string(),
+    });
+    let cls_w = to_wide("ObuntuOsdClass");
+    let title_w = to_wide("Obuntu OSD");
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(osd_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls_w.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let w = (text.chars().count() as i32 * 9 + 48).clamp(220, 480);
+        let h = 42;
+        let x = (sw - w) / 2;
+        let y = DEFAULT_TOP_BAR_HEIGHT + 16;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("failed to create OSD toast window".into());
+        }
+        let pref = DWMWCP_ROUND as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border = hex_to_colorref(&theme.colors.accent);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            &border as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TIMER_REFRESH, 1800, None);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
 }

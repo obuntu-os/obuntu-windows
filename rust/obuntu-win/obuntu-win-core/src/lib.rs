@@ -6,6 +6,7 @@
 
 pub mod ai_control;
 pub mod browsers;
+pub mod driver_prune;
 pub mod flea_compat;
 pub mod footprint;
 pub mod ipc;
@@ -13,10 +14,12 @@ pub mod launcher;
 pub mod layout;
 pub mod linux_compat;
 pub mod manifests;
+pub mod ntfs_index;
 pub mod obuntu_config;
 pub mod plugins;
 pub mod redact;
 pub mod replacements;
+pub mod simd_ops;
 pub mod theme;
 pub mod wm_config;
 

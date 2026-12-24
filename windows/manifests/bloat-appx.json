@@ -4,6 +4,7 @@
   "protected_never_remove": [
     "Microsoft.SecHealthUI",
     "Microsoft.Windows.SecHealthUI",
+    "Microsoft.Windows.Apprep.ChxApp",
     "Microsoft.VCLibs",
     "Microsoft.UI.Xaml",
     "Microsoft.WindowsAppRuntime",
@@ -18,6 +19,8 @@
     "Microsoft.WebMediaExtensions",
     "Microsoft.HEIFImageExtension",
     "Microsoft.AV1VideoExtension",
+    "Microsoft.WebpImageExtension",
+    "Microsoft.RawImageExtension",
     "Microsoft.AAD.BrokerPlugin",
     "Microsoft.AccountsControl",
     "Microsoft.Windows.CloudExperienceHost",
@@ -69,7 +72,14 @@
         "microsoft.windowscommunicationsapps",
         "Microsoft.MicrosoftOfficeHub",
         "Microsoft.Office.OneNote",
-        "Microsoft.DevHome"
+        "Microsoft.DevHome",
+        "Microsoft.Wallet",
+        "Microsoft.OneConnect",
+        "Microsoft.Messaging",
+        "Microsoft.Windows.CallingShellApp",
+        "Microsoft.Advertising.Xaml",
+        "Microsoft.MicrosoftJournal",
+        "Microsoft.Whiteboard"
       ]
     },
     "ai_widgets": {

@@ -48,12 +48,21 @@ pub const REPLACED_COMPONENTS: &[ReplacedComponent] = &[
     },
     ReplacedComponent {
         id: "windows-search",
-        windows_component: "Windows Search Indexer, SearchHost & Bing Search",
-        obuntu_replacement: "obuntu-win-shell.exe --palette (Alt+Space) + obuntu-win-files.exe fuzzy filter",
+        windows_component: "Windows Search Indexer, SearchHost, Windows.edb & Bing Search",
+        obuntu_replacement: "obuntu-win index/search (NTFS USN Journal flat arena + AVX2/SSE2 SIMD) + obuntu-win-shell --palette (Alt+Space)",
         kill_processes: &["SearchHost", "SearchApp", "SearchIndexer"],
         remove_appx: &["Microsoft.BingSearch"],
         remove_capabilities: &[],
         disable_services: &["WSearch"],
+    },
+    ReplacedComponent {
+        id: "windows-taskmgr-osd",
+        windows_component: "WinUI Task Manager, WpnService Action Center & PrintSpooler idle residency",
+        obuntu_replacement: "obuntu-win-shell --perf/--osd + obuntu-win procs + obuntu-win print on|off",
+        kill_processes: &["ShellExperienceHost"],
+        remove_appx: &[],
+        remove_capabilities: &[],
+        disable_services: &["WpnService", "Spooler"],
     },
     ReplacedComponent {
         id: "windows-calculator",

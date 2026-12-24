@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod win_ai;
 #[cfg(windows)]
+mod win_index;
+#[cfg(windows)]
 mod win_linux;
 #[cfg(windows)]
 mod win_ops;
@@ -23,7 +25,11 @@ USAGE:
   obuntu-win setup [--gui | --tui]   (launch Native Rust GUI Setup App or interactive PowerShell TUI)
   obuntu-win audit [--json]
   obuntu-win debloat [--profile minimal|workstation|enterprise] [--keep-xbox] [--keep-onedrive] [--dry-run]
-  obuntu-win slim [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--dry-run] [--json]
+  obuntu-win slim [--compact-os] [--winsxs] [--prune-drivers] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--no-autologgers] [--no-defender-tune] [--dry-run] [--json]
+  obuntu-win index build|status|clear [--drive C] [--root <dir>] [--json]
+  obuntu-win search <query> [--drive C] [--root <dir>] [--rebuild] [--limit N] [--json]
+  obuntu-win procs [--top N] [--group-svchost] [--json]
+  obuntu-win print on|off|status [--dry-run]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -259,8 +265,11 @@ fn main() {
         "slim" => {
             let compact_os = has_flag(&args, "--compact-os");
             let winsxs = has_flag(&args, "--winsxs");
+            let prune_drivers = has_flag(&args, "--prune-drivers");
             let no_hiberfil = has_flag(&args, "--no-hiberfil");
             let no_caps = has_flag(&args, "--no-capabilities");
+            let no_autologgers = has_flag(&args, "--no-autologgers");
+            let no_defender_tune = has_flag(&args, "--no-defender-tune");
             let cap_pagefile_mb = if has_flag(&args, "--cap-pagefile") {
                 Some(
                     flag_val(&args, "--cap-pagefile")
@@ -274,6 +283,9 @@ fn main() {
             {
                 let opts = win_ops::SlimOptions {
                     remove_capabilities: !no_caps,
+                    prune_autologgers: !no_autologgers,
+                    tune_defender_idle: !no_defender_tune,
+                    prune_drivers,
                     winsxs_cleanup: winsxs,
                     compact_os,
                     disable_hiberfil: no_hiberfil,
@@ -305,6 +317,16 @@ fn main() {
                                 r.svchost_split_kb_set
                             );
                             println!(
+                                "  Kernel/ETW:     {} telemetry AutoLoggers pruned, Defender idle CPU tuned={}",
+                                r.autologgers_targeted, r.defender_idle_tuned
+                            );
+                            if r.drivers_superseded_removed > 0 || r.search_edb_mb_reclaimed > 0 {
+                                println!(
+                                    "  Deep Disk:      {} superseded OEM drivers removed, {} MB Windows.edb reclaimed",
+                                    r.drivers_superseded_removed, r.search_edb_mb_reclaimed
+                                );
+                            }
+                            println!(
                                 "  C: Free Disk:   {:.2} GB -> {:.2} GB (delta {:+.2} GB)",
                                 r.before.c_free_gb, r.after.c_free_gb, r.delta.disk_freed_gb
                             );
@@ -324,12 +346,74 @@ fn main() {
             {
                 let svcs = ServicesManifest::embedded().unwrap();
                 println!(
-                    "[linux-dry-run] slim: {} deep services, {} per-user, {} OEM, {} caps (compact_os={compact_os}, winsxs={winsxs}, no_hiberfil={no_hiberfil}, cap_pagefile={cap_pagefile_mb:?}, no_caps={no_caps})",
+                    "[linux-dry-run] slim: {} deep services, {} per-user, {} OEM, {} AutoLoggers, {} caps, {} features (compact_os={compact_os}, winsxs={winsxs}, prune_drivers={prune_drivers}, no_hiberfil={no_hiberfil}, cap_pagefile={cap_pagefile_mb:?}, no_caps={no_caps}, no_autologgers={no_autologgers}, no_defender_tune={no_defender_tune})",
                     svcs.tunable_services(profile, keep_xbox, true).len(),
                     svcs.safe_per_user_services().len(),
                     svcs.safe_oem_services().len(),
-                    svcs.safe_capabilities_remove.len()
+                    svcs.safe_autologgers().len(),
+                    svcs.safe_capabilities_remove.len(),
+                    svcs.safe_optional_features_remove.len()
                 );
+            }
+        }
+        "index" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_index::index_cli(&args, as_json) {
+                    eprintln!("index error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux] NTFS MFT/USN flat-arena indexer runs on Windows (active SIMD tier: {})",
+                    obuntu_win_core::simd_ops::active_simd_tier()
+                );
+            }
+        }
+        "search" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_index::search_cli(&args, as_json) {
+                    eprintln!("search error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux] SIMD instant file search runs on Windows (active SIMD tier: {})",
+                    obuntu_win_core::simd_ops::active_simd_tier()
+                );
+            }
+        }
+        "procs" => {
+            let top_n = flag_val(&args, "--top")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(20);
+            let group_svchost = has_flag(&args, "--group-svchost");
+            #[cfg(windows)]
+            {
+                win_ops::run_procs_report(top_n, group_svchost, as_json);
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] procs (top={top_n}, group_svchost={group_svchost}) runs on Windows");
+            }
+        }
+        "print" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("status");
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_ops::run_print_spooler_cmd(sub, dry_run) {
+                    eprintln!("print error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] print {sub} (on-demand Print Spooler toggle) runs on Windows");
             }
         }
         "harden" => {

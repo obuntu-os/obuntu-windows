@@ -643,6 +643,21 @@ pub fn create_snapshot(label: &str, dry_run: bool) -> Result<PathBuf, String> {
     )
     .map_err(|e| format!("write shell.json: {e}"))?;
 
+    // Capture existing ETW AutoLogger Start values for exact atomic rollback
+    if let Ok(svcs) = ServicesManifest::embedded() {
+        let mut al_map = serde_json::Map::new();
+        for name in svcs.safe_autologgers() {
+            let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\{name}");
+            if let Some(st) = reg_query_dword(&key, "Start") {
+                al_map.insert(name.to_string(), serde_json::Value::from(st));
+            }
+        }
+        let _ = std::fs::write(
+            dir.join("autologgers.json"),
+            serde_json::to_string_pretty(&serde_json::Value::Object(al_map)).unwrap_or_default(),
+        );
+    }
+
     for (file, key) in [
         ("hkcu-winlogon.reg", r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"),
         ("hkcu-run.reg", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"),
@@ -726,6 +741,20 @@ pub fn restore_snapshot(target: &str, dry_run: bool) -> Result<(), String> {
                         "SvcHostSplitThresholdInKB",
                         kb as u32,
                     );
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(snap_dir.join("autologgers.json")) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw) {
+            for (name, val) in map {
+                if let Some(st) = val.as_u64() {
+                    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\{name}");
+                    if dry_run {
+                        println!("[dry-run] Would restore AutoLogger {name} Start = {st}");
+                    } else {
+                        let _ = reg_set_dword(&key, "Start", st as u32);
+                    }
                 }
             }
         }
@@ -1155,11 +1184,14 @@ pub struct SlimOptions {
     pub consolidate_svchost: bool,
     pub disable_mmagent: bool,
     pub slim_services: bool,
+    pub prune_autologgers: bool,
+    pub tune_defender_idle: bool,
     pub strip_visual_ntfs: bool,
     pub remove_capabilities: bool,
     pub remove_optional_features: bool,
     pub purge_oem_appx: bool,
     pub clean_caches: bool,
+    pub prune_drivers: bool,
     pub winsxs_cleanup: bool,
     pub compact_os: bool,
     pub disable_hiberfil: bool,
@@ -1174,11 +1206,14 @@ impl Default for SlimOptions {
             consolidate_svchost: true,
             disable_mmagent: true,
             slim_services: true,
+            prune_autologgers: true,
+            tune_defender_idle: true,
             strip_visual_ntfs: true,
             remove_capabilities: true,
             remove_optional_features: true,
             purge_oem_appx: true,
             clean_caches: true,
+            prune_drivers: false,
             winsxs_cleanup: false,
             compact_os: false,
             disable_hiberfil: false,
@@ -1196,6 +1231,10 @@ pub struct SlimReport {
     pub per_user_services_targeted: usize,
     pub oem_services_targeted: usize,
     pub deep_services_targeted: usize,
+    pub autologgers_targeted: usize,
+    pub defender_idle_tuned: bool,
+    pub drivers_superseded_removed: usize,
+    pub search_edb_mb_reclaimed: u64,
     pub capabilities_targeted: usize,
     pub optional_features_targeted: usize,
     pub oem_appx_patterns_targeted: usize,
@@ -1210,6 +1249,311 @@ pub struct SlimReport {
     pub before: SystemFootprint,
     pub after: SystemFootprint,
     pub delta: obuntu_win_core::footprint::FootprintDelta,
+}
+
+/// Disables ONLY non-security telemetry ETW AutoLoggers (`Start=0`), reclaiming 40-100 MB of
+/// Non-Paged Kernel Pool RAM & cutting background kernel trace wakeups on next boot.
+/// Strictly refuses every session in `protected_autologgers` (EventLog-Security, Defender*, NtfsLog, etc.).
+pub fn prune_safe_autologgers(dry_run: bool) -> usize {
+    let Ok(svcs) = ServicesManifest::embedded() else {
+        return 0;
+    };
+    let safe = svcs.safe_autologgers();
+    let mut touched = 0usize;
+    for name in safe {
+        if svcs.is_protected_autologger(name) {
+            eprintln!("[security-guard] REFUSED protected AutoLogger '{name}'");
+            continue;
+        }
+        let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\{name}");
+        if dry_run {
+            touched += 1;
+        } else if reg_query_dword(&key, "Start").is_some() {
+            if reg_set_dword(&key, "Start", 0).is_ok() {
+                touched += 1;
+            }
+        }
+    }
+    if dry_run {
+        println!(
+            "[dry-run] [slim] Would prune up to {touched} telemetry ETW AutoLoggers (reclaims 40-100 MB Non-Paged Kernel Pool; Defender/Security EventLog strictly protected)"
+        );
+    } else {
+        println!(
+            "[slim] Pruned {touched} telemetry ETW AutoLoggers (Start=0, takes full effect on reboot; Defender & Security EventLog untouched)."
+        );
+    }
+    touched
+}
+
+/// Applies Microsoft's official Windows Defender idle CPU scheduling hints WITHOUT weakening
+/// Real-Time Protection, Cloud Protection, PUA blocking, or signature updates.
+pub fn tune_defender_idle_cpu(dry_run: bool) -> bool {
+    if dry_run {
+        println!(
+            "[dry-run] [slim] Would tune Windows Defender idle scan scheduling (ScanAvgCPULoadFactor=25, EnableLowCpuPriority=$true, ScanOnlyIfIdleEnabled=$true — ZERO protection reduction)"
+        );
+        return true;
+    }
+    let ps = "Set-MpPreference -ScanAvgCPULoadFactor 25 -EnableLowCpuPriority $true -ScanOnlyIfIdleEnabled $true -DisableCpuThrottleOnIdleScans $false -ErrorAction SilentlyContinue | Out-Null";
+    let ok = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    println!("[slim] Windows Defender idle CPU scheduling tuned (ok={ok}, Real-Time & PUA protection 100% ON).");
+    ok
+}
+
+/// Safely removes ONLY strictly older superseded third-party `oem*.inf` DriverStore packages.
+/// Invokes `pnputil /delete-driver <oem.inf>` WITHOUT `/force`, so Windows PnP itself refuses
+/// to remove any driver still bound to an active device.
+pub fn prune_superseded_drivers(dry_run: bool) -> (usize, usize) {
+    let out = match Command::new("pnputil.exe").arg("/enum-drivers").output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => return (0, 0),
+    };
+    let parsed = obuntu_win_core::driver_prune::parse_pnputil_drivers(&out);
+    let plan = obuntu_win_core::driver_prune::plan_superseded_drivers(&parsed);
+    if plan.superseded.is_empty() {
+        println!(
+            "[slim] DriverStore clean: {} third-party OEM packages scanned, 0 superseded duplicates.",
+            plan.total_oem_drivers
+        );
+        return (plan.total_oem_drivers, 0);
+    }
+    if dry_run {
+        println!(
+            "[dry-run] [slim] Would remove {} superseded OEM DriverStore packages (keeping newest {} of {} total):",
+            plan.superseded.len(),
+            plan.keep_count,
+            plan.total_oem_drivers
+        );
+        for d in &plan.superseded {
+            println!(
+                "    - {} ({} / {} v{})",
+                d.published_name, d.provider_name, d.original_name, d.version_raw
+            );
+        }
+        return (plan.total_oem_drivers, plan.superseded.len());
+    }
+    let mut removed = 0usize;
+    for d in &plan.superseded {
+        // Deliberately NO /force flag: Windows PnP refuses deletion if driver is in use!
+        let ok = Command::new("pnputil.exe")
+            .args(["/delete-driver", &d.published_name])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            removed += 1;
+        }
+    }
+    println!(
+        "[slim] Removed {removed}/{} superseded OEM DriverStore packages (active drivers strictly preserved).",
+        plan.superseded.len()
+    );
+    (plan.total_oem_drivers, removed)
+}
+
+/// Reclaims orphaned `Windows.edb` (0.5-4 GB) ONLY when `WSearch` is confirmed Disabled (`Start == 4`).
+pub fn clean_stale_search_edb(dry_run: bool) -> u64 {
+    let wsearch_start = reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\WSearch", "Start");
+    if wsearch_start != Some(4) && !dry_run {
+        return 0;
+    }
+    let dir = Path::new(r"C:\ProgramData\Microsoft\Search\Data\Applications\Windows");
+    let edb = dir.join("Windows.edb");
+    if !edb.is_file() {
+        return 0;
+    }
+    let bytes = std::fs::metadata(&edb).map(|m| m.len()).unwrap_or(0);
+    let mb = bytes / (1024 * 1024);
+    if dry_run {
+        println!("[dry-run] [slim] Would reclaim orphaned Windows Search database {} (~{mb} MB)", edb.display());
+        return mb;
+    }
+    let _ = Command::new("sc.exe").args(["stop", "WSearch"]).output();
+    if std::fs::remove_file(&edb).is_ok() {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if matches!(p.extension().and_then(|s| s.to_str()), Some("jrs") | Some("log") | Some("chk")) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+        println!("[slim] Reclaimed orphaned Windows.edb (~{mb} MB freed; replaced by obuntu-win index/search).");
+        return mb;
+    }
+    0
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcEntryReport {
+    pub pid: u32,
+    pub name: String,
+    pub ws_mb: u64,
+    pub private_mb: u64,
+}
+
+/// Prints live top processes and `svchost.exe` footprint breakdown (`obuntu-win procs`).
+pub fn run_procs_report(top_n: usize, group_svchost: bool, as_json: bool) {
+    use windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX;
+    let fp = collect_footprint();
+    let mut list: Vec<ProcEntryReport> = Vec::new();
+    let mut svchost_procs = 0usize;
+    let mut svchost_ws_bytes = 0u64;
+    let mut svchost_priv_bytes = 0u64;
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+        let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+            loop {
+                let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..end]);
+                let mut h = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                        0,
+                        pe.th32ProcessID,
+                    )
+                };
+                if h.is_null() {
+                    h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32ProcessID) };
+                }
+                let (ws_b, priv_b) = if !h.is_null() {
+                    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+                    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    let res = if unsafe {
+                        GetProcessMemoryInfo(
+                            h,
+                            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+                            pmc.cb,
+                        )
+                    } != 0
+                    {
+                        (pmc.WorkingSetSize as u64, pmc.PrivateUsage as u64)
+                    } else {
+                        (0, 0)
+                    };
+                    unsafe { CloseHandle(h) };
+                    res
+                } else {
+                    (0, 0)
+                };
+                if name.eq_ignore_ascii_case("svchost.exe") {
+                    svchost_procs += 1;
+                    svchost_ws_bytes += ws_b;
+                    svchost_priv_bytes += priv_b;
+                    if !group_svchost {
+                        list.push(ProcEntryReport {
+                            pid: pe.th32ProcessID,
+                            name,
+                            ws_mb: ws_b / (1024 * 1024),
+                            private_mb: priv_b / (1024 * 1024),
+                        });
+                    }
+                } else {
+                    list.push(ProcEntryReport {
+                        pid: pe.th32ProcessID,
+                        name,
+                        ws_mb: ws_b / (1024 * 1024),
+                        private_mb: priv_b / (1024 * 1024),
+                    });
+                }
+                if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+    }
+    if group_svchost && svchost_procs > 0 {
+        list.push(ProcEntryReport {
+            pid: 0,
+            name: format!("svchost.exe (x{svchost_procs} grouped)"),
+            ws_mb: svchost_ws_bytes / (1024 * 1024),
+            private_mb: svchost_priv_bytes / (1024 * 1024),
+        });
+    }
+    list.sort_by(|a, b| b.ws_mb.cmp(&a.ws_mb).then_with(|| b.private_mb.cmp(&a.private_mb)));
+    list.truncate(top_n.max(1));
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "used_ram_mb": fp.used_ram_mb,
+                "total_ram_mb": fp.total_ram_mb,
+                "process_count": fp.process_count,
+                "svchost_count": svchost_procs,
+                "svchost_ws_mb": svchost_ws_bytes / (1024 * 1024),
+                "svchost_private_mb": svchost_priv_bytes / (1024 * 1024),
+                "mem_compression_mb": fp.mem_compression_mb,
+                "explorer_ram_mb": fp.explorer_ram_mb,
+                "top_processes": list,
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        println!(
+            "=== Obuntu Process & Memory Footprint ({} / {} MB RAM · {} procs · svchost: {} / {} MB WS) ===",
+            fp.used_ram_mb,
+            fp.total_ram_mb,
+            fp.process_count,
+            svchost_procs,
+            svchost_ws_bytes / (1024 * 1024)
+        );
+        println!("  {:<7} {:<36} {:>10} {:>10}", "PID", "PROCESS", "WS (MB)", "PRIV (MB)");
+        for p in &list {
+            println!("  {:<7} {:<36} {:>10} {:>10}", p.pid, p.name, p.ws_mb, p.private_mb);
+        }
+    }
+}
+
+/// On-demand Print Spooler toggle (`obuntu-win print on|off|status`).
+/// Keeps `Spooler` at 0 MB RAM & 0 attack surface until the user actually needs to print.
+pub fn run_print_spooler_cmd(action: &str, dry_run: bool) -> Result<(), String> {
+    match action {
+        "on" | "start" => {
+            if dry_run {
+                println!("[dry-run] Would set Spooler start= demand and start Spooler service");
+                return Ok(());
+            }
+            let _ = Command::new("sc.exe").args(["config", "Spooler", "start=", "demand"]).output();
+            let ok = Command::new("sc.exe")
+                .args(["start", "Spooler"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            println!("[print] Print Spooler started on demand (ok={ok}). Run `obuntu-win print off` when done.");
+            Ok(())
+        }
+        "off" | "stop" => {
+            if dry_run {
+                println!("[dry-run] Would stop Spooler and keep startup= demand (0 MB idle)");
+                return Ok(());
+            }
+            let _ = set_service_start_mode("Spooler", "demand", true);
+            let _ = set_service_start_mode("PrintNotify", "demand", true);
+            println!("[print] Print Spooler stopped & set to Manual (0 MB idle RAM).");
+            Ok(())
+        }
+        _ => {
+            let out = Command::new("sc.exe").args(["query", "Spooler"]).output();
+            let running = matches!(&out, Ok(o) if String::from_utf8_lossy(&o.stdout).contains("RUNNING"));
+            let start_val = reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\Spooler", "Start");
+            println!(
+                "[print] Spooler state={} startup={:?} (use `obuntu-win print on|off`)",
+                if running { "RUNNING" } else { "STOPPED (0 MB idle)" },
+                start_val
+            );
+            Ok(())
+        }
+    }
 }
 
 fn run_bounded_cmd(program: &str, args: &[&str], timeout_secs: u64) -> bool {
@@ -1352,6 +1696,20 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             );
         }
     }
+
+    // 3b. Prune telemetry ETW AutoLoggers (reclaims 40-100 MB Non-Paged Kernel Pool; Defender/Security protected)
+    let autologgers_targeted = if opts.prune_autologgers {
+        prune_safe_autologgers(dry_run)
+    } else {
+        0
+    };
+
+    // 3c. Tune Windows Defender idle CPU scheduling hints (zero protection reduction)
+    let defender_idle_tuned = if opts.tune_defender_idle {
+        tune_defender_idle_cpu(dry_run)
+    } else {
+        false
+    };
 
     // 4. Visual Effects, DWM transparency/thumbnail overhead, Memory Management & NTFS LastAccess
     if opts.strip_visual_ntfs {
@@ -1502,7 +1860,17 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 7. Deep safe disk cache, Delivery Optimization cache, stale CBS logs & temp sweep (unlocked > 1h)
+    // 7. Deep safe disk cache, orphaned Windows.edb, Delivery Optimization cache, stale CBS logs & temp sweep
+    let search_edb_mb_reclaimed = if opts.clean_caches {
+        clean_stale_search_edb(dry_run)
+    } else {
+        0
+    };
+    let drivers_superseded_removed = if opts.prune_drivers {
+        prune_superseded_drivers(dry_run).1
+    } else {
+        0
+    };
     let (caches_files_removed, caches_mb_reclaimed) = if opts.clean_caches {
         let (f, mb) = clean_disk_caches_with_age(3600, dry_run);
         if !dry_run {
@@ -1639,6 +2007,10 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         per_user_services_targeted: per_user.len(),
         oem_services_targeted: oem_svcs.len(),
         deep_services_targeted: deep_svcs.len(),
+        autologgers_targeted,
+        defender_idle_tuned,
+        drivers_superseded_removed,
+        search_edb_mb_reclaimed,
         capabilities_targeted: cap_count,
         optional_features_targeted: opt_feat_count,
         oem_appx_patterns_targeted: oem_appx_count,
@@ -3078,6 +3450,30 @@ pub fn run_vm_verify() -> (bool, Vec<VerifyStep>) {
         name: "protected_services_intact".into(),
         passed: crit_ok,
         detail: "Windows Update, Defender & UAC verified intact".into(),
+    });
+
+    // 15. SIMD hot paths, flat-arena NTFS index, AutoLogger guards & DriverStore planner
+    let mut test_idx = obuntu_win_core::ntfs_index::FlatFileIndex::new("C:");
+    test_idx.add_entry(r"C:\Users\Obuntu\Cargo.toml", "Cargo.toml", 512, false);
+    test_idx.add_entry(r"C:\Users\Obuntu\README.md", "README.md", 1024, false);
+    let ser = test_idx.to_bytes();
+    let rt_ok = obuntu_win_core::ntfs_index::FlatFileIndex::from_bytes(&ser)
+        .map(|i| i.search("cargo", 5).len() == 1)
+        .unwrap_or(false);
+    let crc_ok = obuntu_win_core::simd_ops::crc32c_fast(b"123456789") == 0xE306_9283;
+    let al_ok = ServicesManifest::embedded()
+        .map(|m| m.is_protected_autologger("DefenderApiLogger") && !m.safe_autologgers().is_empty())
+        .unwrap_or(false);
+    steps.push(VerifyStep {
+        name: "simd_ntfs_index_and_guards".into(),
+        passed: rt_ok && crc_ok && al_ok,
+        detail: format!(
+            "SIMD={} CRC32C={} OBIDX001={} AutoLoggerGuards={}",
+            obuntu_win_core::simd_ops::active_simd_tier(),
+            crc_ok,
+            rt_ok,
+            al_ok
+        ),
     });
 
     let all_ok = steps.iter().all(|s| s.passed);

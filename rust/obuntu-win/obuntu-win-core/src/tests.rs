@@ -572,3 +572,193 @@ fn native_deb_ar_parser_control_elf_and_dpkg_db_work() {
     assert!(tmp.join("var/lib/dpkg/status").is_file());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn simd_hot_paths_match_scalar_bit_for_bit() {
+    use crate::simd_ops::{
+        active_simd_tier, ascii_lowercase_into, ascii_lowercase_scalar_into, crc32c_fast,
+        crc32c_scalar, darken_bgra32_obsidian_veil, darken_bgra32_scale_scalar,
+        darken_bgra32_scale_simd, find_subslice_scalar, find_subslice_simd,
+        utf16le_ascii_to_lower_bytes, utf16le_ascii_to_lower_scalar,
+    };
+
+    assert!(!active_simd_tier().is_empty());
+
+    // 1. Standard iSCSI Castagnoli CRC32C check vector
+    assert_eq!(crc32c_scalar(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c_fast(b"123456789"), 0xE306_9283);
+    for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 63, 64, 137, 513] {
+        let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        assert_eq!(crc32c_fast(&data), crc32c_scalar(&data), "crc32c mismatch at len={len}");
+    }
+
+    // 2. Vectorized ASCII lowercasing vs scalar across unaligned lengths
+    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 95, 128] {
+        let src: Vec<u8> = (0..len)
+            .map(|i| match i % 5 {
+                0 => b'A' + (i % 26) as u8,
+                1 => b'a' + (i % 26) as u8,
+                2 => b'0' + (i % 10) as u8,
+                3 => b'@', // right below 'A'
+                _ => b'[', // right above 'Z'
+            })
+            .collect();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        ascii_lowercase_into(&src, &mut a);
+        ascii_lowercase_scalar_into(&src, &mut b);
+        assert_eq!(a, b, "ascii_lowercase mismatch at len={len}");
+    }
+
+    // 3. UTF-16LE -> lowercase ASCII fast path + non-ASCII rejection
+    let ascii_u16: Vec<u16> = "C:\\Users\\Obuntu\\Cargo_TOML_File_2026.RS".encode_utf16().collect();
+    let mut u_simd = Vec::new();
+    let mut u_scal = Vec::new();
+    assert!(utf16le_ascii_to_lower_bytes(&ascii_u16, &mut u_simd));
+    assert!(utf16le_ascii_to_lower_scalar(&ascii_u16, &mut u_scal));
+    assert_eq!(u_simd, u_scal);
+    assert_eq!(String::from_utf8(u_simd).unwrap(), "c:\\users\\obuntu\\cargo_toml_file_2026.rs");
+
+    let non_ascii_u16: Vec<u16> = "abcdefghijklmnop_café_extra_chars".encode_utf16().collect();
+    let mut keep = b"prefix:".to_vec();
+    assert!(!utf16le_ascii_to_lower_bytes(&non_ascii_u16, &mut keep));
+    assert_eq!(keep, b"prefix:", "dst must be restored when non-ASCII encountered");
+
+    // 4. Dual-anchor SIMD subslice search
+    let hay = b"0123456789abcdef_obuntu_windows_rust_ntfs_index_needle_tail_xyz_0123456789";
+    for needle in [
+        &b"0123"[..],
+        &b"needle"[..],
+        &b"xyz_0123456789"[..],
+        &b"z"[..],
+        &b"not_present_at_all"[..],
+        &b""[..],
+    ] {
+        assert_eq!(
+            find_subslice_simd(hay, needle),
+            find_subslice_scalar(hay, needle),
+            "subslice mismatch for {:?}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+
+    // 5. BGRA32 framebuffer dimming (alpha untouched, bit-exact with scalar)
+    let mut pixels_simd: Vec<u8> = (0..404).map(|i| ((i * 53 + 7) & 0xFF) as u8).collect();
+    let mut pixels_scal = pixels_simd.clone();
+    darken_bgra32_scale_simd(&mut pixels_simd, 115);
+    darken_bgra32_scale_scalar(&mut pixels_scal, 115);
+    assert_eq!(pixels_simd, pixels_scal);
+
+    let mut alpha_check = vec![200u8, 100, 50, 255, 255, 255, 255, 128];
+    darken_bgra32_obsidian_veil(&mut alpha_check);
+    assert_eq!(alpha_check[3], 255);
+    assert_eq!(alpha_check[7], 128);
+    assert!(alpha_check[0] < 100 && alpha_check[0] > 80);
+}
+
+#[test]
+fn ntfs_flat_arena_index_search_and_crc32c_persistence_work() {
+    use crate::ntfs_index::FlatFileIndex;
+
+    let mut idx = FlatFileIndex::with_capacity("C:", 16);
+    idx.volume_serial = 0xDEAD_BEEF;
+    idx.usn_journal_id = 42;
+    idx.next_usn = 123_456;
+    idx.built_unix = 1_766_599_000;
+
+    idx.add_entry(r"C:\Users\Jordan\Projects\obuntu-win\Cargo.toml", "Cargo.toml", 1024, false);
+    idx.add_entry(r"C:\Users\Jordan\Projects\obuntu-win\src\main.rs", "main.rs", 4096, false);
+    let u16_name: Vec<u16> = "Obuntu_Obsidian_Wallpaper_2026.jpg".encode_utf16().collect();
+    idx.add_utf16_name_entry(
+        r"C:\ProgramData\Obuntu\wallpapers\Obuntu_Obsidian_Wallpaper_2026.jpg",
+        &u16_name,
+        250_000,
+        false,
+    );
+    idx.add_entry(r"C:\Users\Jordan\Documents", "Documents", 0, true);
+
+    // Exact + multi-token + path queries
+    let hits1 = idx.search("cargo.toml", 10);
+    assert_eq!(hits1.len(), 1);
+    assert_eq!(hits1[0].name, "Cargo.toml");
+
+    let hits2 = idx.search("obsidian 2026", 10);
+    assert_eq!(hits2.len(), 1);
+    assert!(hits2[0].path.ends_with("Obuntu_Obsidian_Wallpaper_2026.jpg"));
+
+    let hits3 = idx.search("projects/obuntu-win", 10);
+    assert_eq!(hits3.len(), 2);
+
+    // Binary roundtrip + CRC32C tamper detection
+    let mut wire = idx.to_bytes();
+    let loaded = FlatFileIndex::from_bytes(&wire).expect("valid OBIDX001");
+    assert_eq!(loaded.entries.len(), 4);
+    assert_eq!(loaded.volume_serial, 0xDEAD_BEEF);
+    assert_eq!(loaded.next_usn, 123_456);
+    assert_eq!(loaded.search("main.rs", 5).len(), 1);
+
+    // Flip a byte inside payload -> CRC32C must reject
+    wire[20] ^= 0xFF;
+    assert!(FlatFileIndex::from_bytes(&wire).is_err());
+}
+
+#[test]
+fn driver_pruner_and_autologger_security_guards_hold() {
+    use crate::driver_prune::{parse_pnputil_drivers, plan_superseded_drivers};
+
+    let sample = r#"
+Microsoft PnP Utility
+
+Published Name:     oem12.inf
+Original Name:      nv_dispig.inf
+Provider Name:      NVIDIA
+Class Name:         Display adapters
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     01/15/2025 32.0.15.6636
+
+Published Name:     oem44.inf
+Original Name:      nv_dispig.inf
+Provider Name:      NVIDIA
+Class Name:         Display adapters
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     09/20/2025 32.0.15.8120
+
+Published Name:     oem7.inf
+Original Name:      netwtw6e.inf
+Provider Name:      Intel
+Class Name:         Network adapters
+Driver Version:     05/10/2025 23.80.0.7
+
+Published Name:     display.inf
+Original Name:      display.inf
+Provider Name:      Microsoft
+Class Name:         Display adapters
+Driver Version:     06/21/2006 10.0.26100.1
+"#;
+
+    let parsed = parse_pnputil_drivers(sample);
+    assert_eq!(parsed.len(), 4);
+    let plan = plan_superseded_drivers(&parsed);
+    assert_eq!(plan.total_oem_drivers, 3);
+    assert_eq!(plan.keep_count, 2);
+    assert_eq!(plan.superseded.len(), 1);
+    assert_eq!(plan.superseded[0].published_name, "oem12.inf");
+
+    // Verify new service, AppX & AutoLogger security guards
+    let svcs = ServicesManifest::embedded().unwrap();
+    for must_protect in ["ClipSVC", "InstallService", "WebThreatDefSvc", "WebThreatDefUserSvc"] {
+        assert!(svcs.is_protected(must_protect), "{must_protect} must be protected");
+    }
+    for al in ["EventLog-Security", "DefenderApiLogger", "DefenderAuditLogger", "NtfsLog"] {
+        assert!(svcs.is_protected_autologger(al), "AutoLogger {al} must be protected");
+    }
+    let safe_al = svcs.safe_autologgers();
+    assert!(safe_al.len() >= 10);
+    for l in &safe_al {
+        assert!(!svcs.is_protected_autologger(l));
+    }
+
+    let appx = BloatAppxManifest::embedded().unwrap();
+    assert!(appx.is_protected("Microsoft.Windows.Apprep.ChxApp"));
+    assert!(appx.is_protected("Microsoft.WebpImageExtension"));
+}

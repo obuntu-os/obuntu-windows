@@ -14,6 +14,8 @@
     "Sense",
     "SecurityHealthService",
     "wscsvc",
+    "WebThreatDefSvc",
+    "WebThreatDefUserSvc",
     "mpssvc",
     "BFE",
     "BDESVC",
@@ -21,6 +23,8 @@
     "WbioSrvc",
     "NgcSvc",
     "NgcCtnrSvc",
+    "ClipSVC",
+    "InstallService",
     "Dhcp",
     "Dnscache",
     "NlaSvc",
@@ -84,7 +88,34 @@
     "UserDataSvc",
     "MessagingService",
     "DevicePickerUserSvc",
-    "DevicesFlowUserSvc"
+    "DevicesFlowUserSvc",
+    "AarSvc"
+  ],
+  "protected_autologgers": [
+    "EventLog-Security",
+    "EventLog-System",
+    "EventLog-Application",
+    "DefenderApiLogger",
+    "DefenderAuditLogger",
+    "NtfsLog",
+    "Circular Kernel Context Logger",
+    "LwtNetLog",
+    "NetCore",
+    "UBPM",
+    "WFP-IPsec Trace"
+  ],
+  "safe_autologgers_disable": [
+    "AutoLogger-Diagtrack-Listener",
+    "DiagLog",
+    "Diagtrack-Listener",
+    "ReadyBoot",
+    "CloudExperienceHostOobe",
+    "DataMarket",
+    "SqmLogger",
+    "AITEventLog",
+    "Cellcore",
+    "ScreenOnPowerStudyTraceSession",
+    "WdiContextLog"
   ],
   "oem_bloat_services_disable": [
     "HPAudioAnalytics",
@@ -110,7 +141,19 @@
     "LenovoVantageService",
     "ImControllerService",
     "AsusUpdateCheck",
-    "ArmouryCrateService"
+    "ArmouryCrateService",
+    "DSAService",
+    "DSAUpdateService",
+    "DDVDataCollector",
+    "DDVRulesProcessor",
+    "DDVCollectorSvcApi",
+    "DellTechHub",
+    "HPCommRecovery",
+    "HPSupportSolutionsFrameworkService",
+    "ASUSLinkNear",
+    "ASUSLinkRemote",
+    "AGSService",
+    "AGMService"
   ],
   "safe_capabilities_remove": [
     "App.StepsRecorder~~~~0.0.1.0",
@@ -120,17 +163,26 @@
     "Media.WindowsMediaPlayer~~~~0.0.12.0",
     "Microsoft.Windows.WordPad~~~~0.0.1.0",
     "Print.Fax.Scan~~~~0.0.1.0",
-    "OneCoreUAP.OneSync~~~~0.0.1.0"
+    "OneCoreUAP.OneSync~~~~0.0.1.0",
+    "Microsoft.Wallpapers.Extended~~~~0.0.1.0",
+    "Microsoft.Windows.PowerShell.ISE~~~~0.0.1.0"
   ],
   "safe_optional_features_remove": [
     "Printing-XPSServices-Features",
+    "Printing-Foundation-InternetPrinting-Client",
+    "Printing-Foundation-LPDPrintService",
+    "Printing-Foundation-LPRPortMonitor",
     "WorkFolders-Client",
     "MediaPlayback",
     "WindowsMediaPlayer",
     "SMB1Protocol",
     "Internet-Explorer-Optional-amd64",
     "Recall",
-    "SearchEngine-Client-Package"
+    "SearchEngine-Client-Package",
+    "MSRDC-Infrastructure",
+    "SimpleTCP",
+    "TelnetClient",
+    "TFTP"
   ],
   "oem_bloat_appx_patterns": [
     "AD2F1837.",
@@ -672,6 +724,182 @@
       "stop_now": true,
       "category": "performance",
       "reason": "Start on demand when printing; eliminates idle spoolsv.exe RAM and attack surface"
+    },
+    {
+      "name": "PrintNotify",
+      "display": "Printer Extensions and Notifications",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Companion to Print Spooler; start on demand when printing"
+    },
+    {
+      "name": "AJRouter",
+      "display": "AllJoyn Router Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Deprecated IoT AllJoyn routing daemon"
+    },
+    {
+      "name": "ALG",
+      "display": "Application Layer Gateway Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Legacy Internet Connection Sharing FTP plugin"
+    },
+    {
+      "name": "DiagSvc",
+      "display": "Diagnostic Execution Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Diagnostic troubleshooting helper only needed on demand"
+    },
+    {
+      "name": "FontCache3.0.0.0",
+      "display": "Windows Presentation Foundation Font Cache 3.0.0.0",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Legacy .NET 3.0 WPF font cache unused on modern Windows 11"
+    },
+    {
+      "name": "GameInputSvc",
+      "display": "Microsoft GameInput Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "xbox_gaming",
+      "reason": "Controller input daemon; start on demand when gaming"
+    },
+    {
+      "name": "GraphicsPerfSvc",
+      "display": "Graphics Performance Monitor Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "telemetry",
+      "reason": "Background GPU telemetry/counter collector"
+    },
+    {
+      "name": "lmhosts",
+      "display": "TCP/IP NetBIOS Helper",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Legacy NetBIOS name resolution; reduces idle RAM and LAN spoofing surface"
+    },
+    {
+      "name": "Netlogon",
+      "display": "Netlogon",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Active Directory domain controller auth daemon unused on standalone workstations"
+    },
+    {
+      "name": "PeerDistSvc",
+      "display": "BranchCache",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Enterprise WAN branch office cache unused on standalone workstations"
+    },
+    {
+      "name": "pla",
+      "display": "Performance Logs & Alerts",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand when profiling"
+    },
+    {
+      "name": "SharedRealitySvc",
+      "display": "Spatial Data Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Deprecated Windows Mixed Reality spatial service"
+    },
+    {
+      "name": "spectrum",
+      "display": "Windows Perception Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Deprecated Windows Mixed Reality perception service"
+    },
+    {
+      "name": "perceptionsimulation",
+      "display": "Windows Perception Simulation Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Deprecated Windows Mixed Reality simulation host"
+    },
+    {
+      "name": "VacSvc",
+      "display": "Volumetric Audio Compositor Service",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Deprecated Mixed Reality spatial audio compositor"
+    },
+    {
+      "name": "stisvc",
+      "display": "Windows Image Acquisition (WIA)",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Start on demand only when a scanner/camera is attached"
+    },
+    {
+      "name": "upnphost",
+      "display": "UPnP Device Host",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Companion to SSDPSRV; start on demand"
+    },
+    {
+      "name": "Wecsvc",
+      "display": "Windows Event Collector",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Remote enterprise event subscription collector unused on workstations"
+    },
+    {
+      "name": "WiaRpc",
+      "display": "Still Image Acquisition Events",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Scanner button event forwarder; start on demand"
+    },
+    {
+      "name": "WinRM",
+      "display": "Windows Remote Management (WS-Management)",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Eliminates idle remote management listener RAM and attack surface"
+    },
+    {
+      "name": "WPDBusEnum",
+      "display": "Portable Device Enumerator Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "MTP phone/camera policy daemon; starts on demand when plugged in"
+    },
+    {
+      "name": "WwanSvc",
+      "display": "WWAN AutoConfig",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Cellular LTE/5G modem manager; starts on demand if a WWAN modem is present"
     }
   ],
   "scheduled_tasks_disable": [
@@ -679,23 +907,46 @@
     "\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
     "\\Microsoft\\Windows\\Application Experience\\StartupAppTask",
     "\\Microsoft\\Windows\\Application Experience\\PcaPatchDbTask",
+    "\\Microsoft\\Windows\\Application Experience\\MareBackup",
     "\\Microsoft\\Windows\\Autochk\\Proxy",
     "\\Microsoft\\Windows\\CloudExperienceHost\\CreateObjectTask",
+    "\\Microsoft\\Windows\\CloudRestore\\Backup",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\Consolidator",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\UsbCeip",
     "\\Microsoft\\Windows\\Customer Experience Improvement Program\\KernelCeipTask",
+    "\\Microsoft\\Windows\\Device Information\\Device",
+    "\\Microsoft\\Windows\\Device Information\\Device User",
+    "\\Microsoft\\Windows\\Diagnosis\\Scheduled",
+    "\\Microsoft\\Windows\\Diagnosis\\RecommendedTroubleshootingScanner",
     "\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector",
+    "\\Microsoft\\Windows\\DiskFootprint\\Diagnostics",
     "\\Microsoft\\Windows\\Feedback\\Siuf\\DmClient",
     "\\Microsoft\\Windows\\Feedback\\Siuf\\DmClientOnScenarioDownload",
-    "\\Microsoft\\Windows\\Maps\\MapsToastTask",
-    "\\Microsoft\\Windows\\Maps\\MapsUpdateTask",
-    "\\Microsoft\\Windows\\PI\\Sqm-Tasks",
-    "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
-    "\\Microsoft\\Windows\\Windows Error Reporting\\QueueReporting",
-    "\\Microsoft\\Windows\\Diagnosis\\Scheduled",
     "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\ReconcileFeatures",
     "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\UsageDataFlushing",
     "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\UsageDataReporting",
-    "\\Microsoft\\Windows\\Flighting\\OneSettings\\RefreshCache"
+    "\\Microsoft\\Windows\\Flighting\\FeatureConfig\\GovParams",
+    "\\Microsoft\\Windows\\Flighting\\OneSettings\\RefreshCache",
+    "\\Microsoft\\Windows\\Input\\LocalUserSyncDataAvailable",
+    "\\Microsoft\\Windows\\Input\\MouseSyncDataAvailable",
+    "\\Microsoft\\Windows\\Input\\PenSyncDataAvailable",
+    "\\Microsoft\\Windows\\Input\\TouchpadSyncDataAvailable",
+    "\\Microsoft\\Windows\\Location\\Notifications",
+    "\\Microsoft\\Windows\\Location\\WindowsActionDialog",
+    "\\Microsoft\\Windows\\Maintenance\\WinSAT",
+    "\\Microsoft\\Windows\\Maps\\MapsToastTask",
+    "\\Microsoft\\Windows\\Maps\\MapsUpdateTask",
+    "\\Microsoft\\Windows\\NetTrace\\GatherNetworkInfo",
+    "\\Microsoft\\Windows\\PI\\Sqm-Tasks",
+    "\\Microsoft\\Windows\\Power Efficiency Diagnostics\\AnalyzeSystem",
+    "\\Microsoft\\Windows\\PushToInstall\\LoginCheck",
+    "\\Microsoft\\Windows\\PushToInstall\\Registration",
+    "\\Microsoft\\Windows\\RetailDemo\\CleanupOfflineContent",
+    "\\Microsoft\\Windows\\Shell\\FamilySafetyMonitor",
+    "\\Microsoft\\Windows\\Shell\\FamilySafetyRefreshTask",
+    "\\Microsoft\\Windows\\Speech\\SpeechModelDownloadTask",
+    "\\Microsoft\\Windows\\Windows Error Reporting\\QueueReporting",
+    "\\Microsoft\\Windows\\WwanSvc\\NotificationTask",
+    "\\Microsoft\\Windows\\WwanSvc\\OobeDiscovery"
   ]
 }

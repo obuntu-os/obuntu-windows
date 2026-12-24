@@ -102,6 +102,10 @@ pub struct ServicesManifest {
     #[serde(default)]
     pub per_user_services_disable: Vec<String>,
     #[serde(default)]
+    pub protected_autologgers: Vec<String>,
+    #[serde(default)]
+    pub safe_autologgers_disable: Vec<String>,
+    #[serde(default)]
     pub oem_bloat_services_disable: Vec<String>,
     #[serde(default)]
     pub safe_capabilities_remove: Vec<String>,
@@ -141,6 +145,21 @@ impl ServicesManifest {
         self.oem_bloat_services_disable
             .iter()
             .filter(|s| !self.is_protected(s))
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn is_protected_autologger(&self, logger_name: &str) -> bool {
+        let low = logger_name.to_ascii_lowercase();
+        self.protected_autologgers
+            .iter()
+            .any(|g| g.to_ascii_lowercase() == low)
+    }
+
+    pub fn safe_autologgers(&self) -> Vec<&str> {
+        self.safe_autologgers_disable
+            .iter()
+            .filter(|l| !self.is_protected_autologger(l))
             .map(String::as_str)
             .collect()
     }
