@@ -16,6 +16,7 @@ use obuntu_win_core::linux_compat::{
 };
 use obuntu_win_core::theme::default_state_root;
 use serde::Serialize;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -556,21 +557,18 @@ pub fn collect_linux_status() -> LinuxCompatStatus {
     let enabled = shims_installed >= 30
         || default_state_root().join("current/obuntu-native.json").is_file();
 
-    let wsl_running = Command::new("tasklist.exe")
-        .args(["/FI", "IMAGENAME eq vmmemWSL.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("vmmemwsl"))
-        .unwrap_or(false);
-    let wsl_feature_enabled = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_OptionalFeature -Filter \"Name='Microsoft-Windows-Subsystem-Linux'\" -ErrorAction SilentlyContinue).InstallState -eq 1",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("true"))
+    let wsl_running = crate::win_native::count_processes_by_exe("vmmemWSL.exe") > 0;
+    let wsl_feature_enabled = crate::win_ops::reg_query_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\LxssManager",
+        "Start",
+    )
+    .map(|v| v != 4)
+    .unwrap_or(false)
+        || crate::win_ops::reg_query_dword(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\WSLService",
+            "Start",
+        )
+        .map(|v| v != 4)
         .unwrap_or(false);
 
     LinuxCompatStatus {
@@ -633,11 +631,22 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             if args.is_empty() {
                 launch_elevated_uac("shell")
             } else {
-                let joined = args.join(" ");
-                let ps_cmd = format!("-NoExit -Command \"& {joined}\"");
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-Command", &format!("Start-Process powershell -Verb RunAs -ArgumentList '{ps_cmd}'")])
-                    .spawn();
+                // Direct Win32 ShellExecuteW("runas") without spawning hidden PowerShell wrapper
+                let exe = &args[0];
+                let rest = args[1..].join(" ");
+                let verb: Vec<u16> = std::ffi::OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+                let file: Vec<u16> = std::ffi::OsStr::new(exe).encode_wide().chain(Some(0)).collect();
+                let params: Vec<u16> = std::ffi::OsStr::new(&rest).encode_wide().chain(Some(0)).collect();
+                unsafe {
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(
+                        std::ptr::null_mut(),
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        if rest.is_empty() { std::ptr::null() } else { params.as_ptr() },
+                        std::ptr::null(),
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                    );
+                }
                 Ok(())
             }
         }
@@ -666,12 +675,11 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "uptime" => {
-            let out = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", "$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; \"up $($u.Days)d $($u.Hours)h $($u.Minutes)m\""])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| e.to_string())?;
-            print!("{}", String::from_utf8_lossy(&out.stdout));
+            let secs = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+            let days = secs / 86_400;
+            let hrs = (secs % 86_400) / 3_600;
+            let mins = (secs % 3_600) / 60;
+            println!("up {days}d {hrs}h {mins}m");
             Ok(())
         }
         "systemctl" => {
@@ -681,38 +689,51 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
                     .unwrap_or(Ok(()));
             }
             let svc = args.get(1).map(String::as_str).unwrap_or("");
-            let ps = match act {
-                "status" if !svc.is_empty() => format!("Get-Service -Name '{svc}' -ErrorAction SilentlyContinue | Format-Table Name,Status,StartType -AutoSize"),
-                "start" if !svc.is_empty() => format!("Start-Service -Name '{svc}'"),
-                "stop" if !svc.is_empty() => format!("Stop-Service -Name '{svc}'"),
-                "restart" if !svc.is_empty() => format!("Restart-Service -Name '{svc}'"),
-                "enable" if !svc.is_empty() => format!("Set-Service -Name '{svc}' -StartupType Automatic"),
-                "disable" if !svc.is_empty() => format!("Set-Service -Name '{svc}' -StartupType Disabled"),
-                _ => "Get-Service | Where-Object { $_.Status -eq 'Running' } | Select-Object -First 30 Name,Status,StartType | Format-Table -AutoSize".into(),
-            };
-            let out = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", &ps])
-                .output()
-                .map_err(|e| e.to_string())?;
-            print!("{}", String::from_utf8_lossy(&out.stdout));
-            Ok(())
+            match act {
+                "status" if !svc.is_empty() => {
+                    let svcs = crate::win_native::enum_win32_services();
+                    if let Some(s) = svcs.iter().find(|x| x.name.eq_ignore_ascii_case(svc)) {
+                        println!(
+                            "{} ({}) — {} (PID {})",
+                            s.name,
+                            s.display_name,
+                            if s.running { "active (running)" } else { "inactive (dead)" },
+                            s.pid
+                        );
+                    } else {
+                        println!("Unit {svc} could not be found.");
+                    }
+                    Ok(())
+                }
+                "start" | "stop" | "disable" if !svc.is_empty() => {
+                    crate::win_phase4::service_cli(&["service".into(), act.into(), svc.into()], false, false)
+                }
+                "enable" if !svc.is_empty() => {
+                    let _ = Command::new("sc.exe")
+                        .args(["config", svc, "start=", "auto"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    Ok(())
+                }
+                "restart" if !svc.is_empty() => crate::win_update::restart_safe_user_service(svc, false),
+                _ => {
+                    let svcs = crate::win_native::enum_win32_services();
+                    println!("{:<32} {:<10} {}", "UNIT", "STATE", "DESCRIPTION");
+                    for s in svcs.iter().filter(|x| x.running).take(40) {
+                        println!("{:<32} {:<10} {}", s.name, "running", s.display_name);
+                    }
+                    Ok(())
+                }
+            }
         }
         "journalctl" => {
             let n = args
                 .iter()
                 .position(|a| a == "-n")
                 .and_then(|i| args.get(i + 1))
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(20);
-            let ps = format!(
-                "Get-WinEvent -FilterHashtable @{{LogName=@('Application','System'); Level=@(1,2,3)}} -MaxEvents {n} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) [$($_.ProviderName)] $(($_.Message -replace '\\s+',' ').Substring(0,[Math]::Min(140,($_.Message -replace '\\s+',' ').Length)))\" }}"
-            );
-            let out = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", &ps])
-                .output()
-                .map_err(|e| e.to_string())?;
-            print!("{}", String::from_utf8_lossy(&out.stdout));
-            Ok(())
+                .cloned()
+                .unwrap_or_else(|| "20".into());
+            crate::win_phase4::logs_cli(&["logs".into(), "system".into(), "--limit".into(), n], false)
         }
         "which" => {
             let target = args.first().ok_or("usage: which <command>")?;
@@ -733,11 +754,11 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "ps" => {
-            let out = Command::new("powershell.exe")
-                .args(["-NoProfile", "-Command", "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Id,ProcessName,@{N='RAM_MB';E={[Math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            print!("{}", String::from_utf8_lossy(&out.stdout));
+            let rows = crate::win_native::top_processes_by_ram_native(25);
+            println!("{:<8} {:<32} {:>8}", "PID", "PROCESS", "RAM_MB");
+            for (pid, name, mb) in rows {
+                println!("{:<8} {:<32} {:>8.1}", pid, name, mb);
+            }
             Ok(())
         }
         "kill" => {
@@ -911,77 +932,7 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "hyprctl" => {
-            let json_mode = args.first().map(String::as_str) == Some("-j");
-            let sub_idx = if json_mode { 1 } else { 0 };
-            let sub = args.get(sub_idx).map(String::as_str).unwrap_or("activeworkspace");
-            match sub {
-                "clients" => {
-                    let mut out = Vec::new();
-                    if let Some(obuntu_win_core::ipc::WmResponse::Ok { state: Some(st) }) =
-                        crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::GetState)
-                    {
-                        for (i, w) in st.windows.iter().enumerate() {
-                            let ws_name = if w.minimized {
-                                "special:minimized".to_string()
-                            } else {
-                                w.workspace.to_string()
-                            };
-                            let ws_id: i32 = if w.minimized { -99 } else { w.workspace as i32 };
-                            let cls = w.process_name.strip_suffix(".exe").unwrap_or(&w.process_name);
-                            out.push(serde_json::json!({
-                                "address": format!("0x{:x}", w.hwnd),
-                                "title": w.title,
-                                "initialTitle": w.title,
-                                "class": cls,
-                                "mapped": true,
-                                "focusHistoryID": if w.focused { 0 } else { i + 1 },
-                                "workspace": { "id": ws_id, "name": ws_name }
-                            }));
-                        }
-                    }
-                    println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
-                }
-                "dispatch" => {
-                    let d = args.get(sub_idx + 1).map(String::as_str).unwrap_or("");
-                    let arg = args.get(sub_idx + 2).map(String::as_str).unwrap_or("");
-                    match d {
-                        "workspace" => {
-                            if let Ok(ws) = arg.parse::<u8>() {
-                                let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::FocusWorkspace { workspace: ws });
-                            }
-                        }
-                        "togglefloating" => {
-                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::ToggleFloating);
-                        }
-                        "fullscreen" => {
-                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::ToggleFullscreen);
-                        }
-                        "killactive" => {
-                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::CloseActive);
-                        }
-                        "focuswindow" => {
-                            let hex = arg.trim_start_matches("address:").trim_start_matches("0x");
-                            if let Ok(hwnd) = u64::from_str_radix(hex, 16) {
-                                let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::FocusWindow { hwnd });
-                            }
-                        }
-                        "exit" => {
-                            let _ = crate::win_qml_bridge::dispatch_qml_shim("obuntu-power", &["logout".into()]);
-                        }
-                        "exec" => {
-                            if !arg.is_empty() {
-                                let _ = smart_open(arg);
-                            }
-                        }
-                        _ => {}
-                    }
-                    println!("ok");
-                }
-                _ => {
-                    let resp = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::GetState);
-                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
-                }
-            }
+            handle_hyprctl(args)?;
             Ok(())
         }
         // POSIX coreutils delegated to native Git/MSYS2 usr/bin (zero VM!) or PowerShell fallback
@@ -1024,6 +975,404 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Err(format!("unknown native Obuntu command '{other}'"))
         }
     }
+}
+
+fn parse_hypr_address(raw: &str) -> Option<u64> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("address:")
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    u64::from_str_radix(cleaned, 16)
+        .ok()
+        .or_else(|| cleaned.parse::<u64>().ok())
+}
+
+fn hypr_client_json(w: &obuntu_win_core::ipc::WindowInfo, idx: usize) -> serde_json::Value {
+    let ws_name = if w.minimized {
+        "special:minimized".to_string()
+    } else {
+        w.workspace.to_string()
+    };
+    let ws_id: i32 = if w.minimized { -99 } else { w.workspace as i32 };
+    let cls = if !w.process_name.is_empty() {
+        w.process_name
+            .strip_suffix(".exe")
+            .or_else(|| w.process_name.strip_suffix(".EXE"))
+            .unwrap_or(&w.process_name)
+    } else {
+        w.class_name.as_str()
+    };
+    serde_json::json!({
+        "address": format!("0x{:x}", w.hwnd),
+        "mapped": !w.minimized,
+        "hidden": w.minimized,
+        "at": [w.x, w.y],
+        "size": [w.width, w.height],
+        "workspace": { "id": ws_id, "name": ws_name },
+        "floating": w.floating,
+        "pseudo": false,
+        "monitor": 0,
+        "class": cls,
+        "initialClass": cls,
+        "title": w.title,
+        "initialTitle": w.title,
+        "pid": w.pid,
+        "xwayland": false,
+        "pinned": w.pinned,
+        "fullscreen": if w.fullscreen { 2 } else { 0 },
+        "fullscreenClient": if w.fullscreen { 2 } else { 0 },
+        "focusHistoryID": if w.focused { 0 } else { idx + 1 }
+    })
+}
+
+fn enumerate_win32_monitors(active_ws: u8) -> Vec<serde_json::Value> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+
+    unsafe extern "system" fn mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(data as *mut Vec<(String, i32, i32, i32, i32, bool)>);
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _) != 0 {
+            let r = mi.monitorInfo.rcMonitor;
+            let nul = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+            let name = String::from_utf16_lossy(&mi.szDevice[..nul])
+                .trim_start_matches(r"\\.\")
+                .to_string();
+            let primary = (mi.monitorInfo.dwFlags & 1) != 0;
+            out.push((
+                name,
+                r.left,
+                r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                primary,
+            ));
+        }
+        1
+    }
+
+    let mut raw: Vec<(String, i32, i32, i32, i32, bool)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(mon_cb),
+            &mut raw as *mut _ as LPARAM,
+        );
+    }
+    if raw.is_empty() {
+        raw.push(("DISPLAY1".into(), 0, 0, 1920, 1080, true));
+    }
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (name, x, y, w, h, focused))| {
+            serde_json::json!({
+                "id": i,
+                "name": name,
+                "description": format!("Obuntu Windows Monitor {}", i + 1),
+                "width": w,
+                "height": h,
+                "refreshRate": 60.0,
+                "x": x,
+                "y": y,
+                "activeWorkspace": { "id": active_ws, "name": active_ws.to_string() },
+                "specialWorkspace": { "id": 0, "name": "" },
+                "reserved": [0, 24, 0, 42],
+                "scale": 1.0,
+                "transform": 0,
+                "focused": focused
+            })
+        })
+        .collect()
+}
+
+fn dispatch_hyprctl_single(args: &[String]) -> Result<(), String> {
+    use obuntu_win_core::ipc::{WmCommand, WmResponse};
+    let mut json_mode = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-j" | "--json" => {
+                json_mode = true;
+                idx += 1;
+            }
+            "-q" | "--quiet" => {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    let sub = args.get(idx).map(String::as_str).unwrap_or("activeworkspace");
+    match sub {
+        "clients" => {
+            let mut out = Vec::new();
+            if let Some(WmResponse::Ok { state: Some(st) }) =
+                crate::win_ops::send_wm_ipc(&WmCommand::GetState)
+            {
+                for (i, w) in st.windows.iter().enumerate() {
+                    out.push(hypr_client_json(w, i));
+                }
+            }
+            println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
+        }
+        "activewindow" => {
+            let obj = if let Some(WmResponse::Ok { state: Some(st) }) =
+                crate::win_ops::send_wm_ipc(&WmCommand::GetState)
+            {
+                st.windows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, w)| w.focused)
+                    .map(|(i, w)| hypr_client_json(w, i))
+                    .unwrap_or_else(|| serde_json::json!({}))
+            } else {
+                serde_json::json!({})
+            };
+            println!("{}", serde_json::to_string(&obj).unwrap_or_else(|_| "{}".into()));
+        }
+        "activeworkspace" => {
+            let obj = if let Some(WmResponse::Ok { state: Some(st) }) =
+                crate::win_ops::send_wm_ipc(&WmCommand::GetState)
+            {
+                let count = st
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == st.active_workspace)
+                    .map(|ws| ws.window_count)
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "id": st.active_workspace,
+                    "name": st.active_workspace.to_string(),
+                    "monitor": "DISPLAY1",
+                    "monitorID": 0,
+                    "windows": count,
+                    "hasfullscreen": st.windows.iter().any(|w| w.workspace == st.active_workspace && w.fullscreen),
+                    "lastwindow": format!("0x{:x}", st.focused_hwnd),
+                    "lastwindowtitle": st.focused_title
+                })
+            } else {
+                serde_json::json!({ "id": 1, "name": "1", "monitor": "DISPLAY1", "monitorID": 0, "windows": 0 })
+            };
+            if json_mode {
+                println!("{}", serde_json::to_string(&obj).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!(
+                    "workspace ID {} ({}) on monitor DISPLAY1:\n\twindows: {}",
+                    obj["id"], obj["name"], obj["windows"]
+                );
+            }
+        }
+        "workspaces" => {
+            let mut out = Vec::new();
+            if let Some(WmResponse::Ok { state: Some(st) }) =
+                crate::win_ops::send_wm_ipc(&WmCommand::GetState)
+            {
+                for ws in &st.workspaces {
+                    if ws.window_count > 0 || ws.active {
+                        out.push(serde_json::json!({
+                            "id": ws.id,
+                            "name": ws.id.to_string(),
+                            "monitor": "DISPLAY1",
+                            "monitorID": 0,
+                            "windows": ws.window_count,
+                            "hasfullscreen": st.windows.iter().any(|w| w.workspace == ws.id && w.fullscreen),
+                        }));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
+        }
+        "monitors" => {
+            let active_ws = match crate::win_ops::send_wm_ipc(&WmCommand::GetState) {
+                Some(WmResponse::Ok { state: Some(st) }) => st.active_workspace,
+                _ => 1,
+            };
+            let mons = enumerate_win32_monitors(active_ws);
+            println!("{}", serde_json::to_string(&mons).unwrap_or_else(|_| "[]".into()));
+        }
+        "binds" => {
+            let cur_dir = default_state_root().join("current");
+            let wm_cfg = obuntu_win_core::wm_config::WmUserConfig::load_or_create(&cur_dir);
+            let st = obuntu_win_core::hotkeys::load_keys_state();
+            let (rows, _) = obuntu_win_core::hotkeys::resolve_live_bindings(
+                &st,
+                &wm_cfg.custom_unbinds,
+                &wm_cfg.custom_binds,
+            );
+            let out: Vec<serde_json::Value> = rows
+                .iter()
+                .map(obuntu_win_core::hotkeys::ResolvedBind::to_hyprctl_bind_json)
+                .collect();
+            println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
+        }
+        "configerrors" => {
+            println!("[]");
+        }
+        "version" => {
+            let v = serde_json::json!({
+                "branch": "master",
+                "tag": "obuntu-win-wm",
+                "version": env!("CARGO_PKG_VERSION"),
+                "flags": ["win32", "dwm", "obuntu"]
+            });
+            println!("{}", serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()));
+        }
+        "reload" => {
+            let _ = crate::win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+            println!("ok");
+        }
+        "dispatch" => {
+            let d = args.get(idx + 1).map(String::as_str).unwrap_or("");
+            let rest: Vec<&str> = args
+                .get(idx + 2..)
+                .map(|s| s.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let arg_joined = rest.join(" ");
+            let arg = arg_joined.trim();
+            match d {
+                "workspace" => {
+                    if let Ok(ws) = arg.parse::<u8>() {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::FocusWorkspace { workspace: ws });
+                    } else if matches!(arg, "e+1" | "r+1" | "+1" | "m+1") {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::SwitchWorkspaceRelative { delta: 1 });
+                    } else if matches!(arg, "e-1" | "r-1" | "-1" | "m-1") {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::SwitchWorkspaceRelative { delta: -1 });
+                    } else if arg == "previous" {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::FocusPreviousWorkspace);
+                    }
+                }
+                "movetoworkspace" | "movetoworkspacesilent" => {
+                    let silent = d == "movetoworkspacesilent";
+                    let (target_ws, addr_part) = match arg.split_once(',') {
+                        Some((w, a)) => (w.trim(), Some(a.trim())),
+                        None => (arg, None),
+                    };
+                    let hwnd = addr_part.and_then(parse_hypr_address);
+                    if target_ws.eq_ignore_ascii_case("special:minimized") {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::MinimizeWindow { hwnd });
+                    } else if target_ws.eq_ignore_ascii_case("special:scratchpad") {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::SendToScratchpad { hwnd });
+                    } else if let Ok(ws) = target_ws.parse::<u8>() {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::MoveWindowToWorkspace {
+                            hwnd,
+                            workspace: ws,
+                            silent,
+                        });
+                    }
+                }
+                "togglespecialworkspace" => {
+                    if arg.eq_ignore_ascii_case("scratchpad") || arg.is_empty() {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::ToggleScratchpad);
+                    }
+                }
+                "togglefloating" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::ToggleFloating);
+                }
+                "pin" => {
+                    let hwnd = parse_hypr_address(arg);
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::TogglePin { hwnd });
+                }
+                "togglesplit" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::ToggleSplit);
+                }
+                "fullscreen" | "fullscreenstate" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::ToggleFullscreen);
+                }
+                "killactive" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::CloseActive);
+                }
+                "closewindow" => {
+                    if let Some(hwnd) = parse_hypr_address(arg) {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::CloseWindow { hwnd });
+                    }
+                }
+                "focuswindow" => {
+                    if let Some(hwnd) = parse_hypr_address(arg) {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::FocusWindow { hwnd });
+                    }
+                }
+                "alterzorder" => {
+                    let hwnd = arg.split_once(',').and_then(|(_, a)| parse_hypr_address(a));
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::BringToTop { hwnd });
+                }
+                "bringactivetotop" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::BringToTop { hwnd: None });
+                }
+                "cyclenext" => {
+                    let reverse = arg.contains("prev");
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::CycleNext { reverse });
+                }
+                "movefocus" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::MoveFocus {
+                        direction: arg.to_string(),
+                    });
+                }
+                "swapwindow" => {
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::SwapWindow {
+                        direction: arg.to_string(),
+                    });
+                }
+                "movewindow" => {
+                    if let Some(dir) = arg.strip_prefix("mon:") {
+                        let _ = crate::win_ops::send_wm_ipc(&WmCommand::MoveWindowToMonitor {
+                            hwnd: None,
+                            direction: dir.trim().to_string(),
+                        });
+                    }
+                }
+                "resizeactive" => {
+                    let nums: Vec<i32> = arg
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<i32>().ok())
+                        .collect();
+                    let dx = nums.first().copied().unwrap_or(0);
+                    let dy = nums.get(1).copied().unwrap_or(0);
+                    let _ = crate::win_ops::send_wm_ipc(&WmCommand::ResizeActive { dx, dy });
+                }
+                "exit" => {
+                    let _ = crate::win_qml_bridge::dispatch_qml_shim("obuntu-power", &["logout".into()]);
+                }
+                "exec" => {
+                    if !arg.is_empty() {
+                        let _ = smart_open(arg);
+                    }
+                }
+                _ => {}
+            }
+            println!("ok");
+        }
+        _ => {
+            let resp = crate::win_ops::send_wm_ipc(&WmCommand::GetState);
+            println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
+        }
+    }
+    Ok(())
+}
+
+fn handle_hyprctl(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("--batch") {
+        let batch_str = args.get(1).map(String::as_str).unwrap_or("");
+        for piece in batch_str.split(';') {
+            let tokens: Vec<String> = piece
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            if !tokens.is_empty() {
+                let _ = dispatch_hyprctl_single(&tokens);
+            }
+        }
+        return Ok(());
+    }
+    dispatch_hyprctl_single(args)
 }
 
 pub fn apt_cli(args: &[String]) -> Result<(), String> {

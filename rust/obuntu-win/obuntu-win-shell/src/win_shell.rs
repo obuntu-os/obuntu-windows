@@ -2049,52 +2049,32 @@ fn execute_palette_action(action: &PaletteAction) {
             }
             "ai_diagnose" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' ai diagnose", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "ai", "diagnose"])
                     .spawn();
             }
             "purge_windows_ai" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' ai purge-windows-ai", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "ai", "purge-windows-ai"])
                     .spawn();
             }
             "plugins" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' plugin list", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "plugin", "list"])
                     .spawn();
             }
             "doctor" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' doctor", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "doctor"])
                     .spawn();
             }
             "browser_pick" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' browser pick", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "browser", "pick"])
                     .spawn();
             }
             "clipboard" => {
@@ -2119,22 +2099,14 @@ fn execute_palette_action(action: &PaletteAction) {
             }
             "purge_replaced" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' purge-replaced", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "purge-replaced"])
                     .spawn();
             }
             "audit" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' audit", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "audit"])
                     .spawn();
             }
             "updates_center" => {
@@ -2144,12 +2116,8 @@ fn execute_palette_action(action: &PaletteAction) {
             }
             "live_patch_now" => {
                 let cli = sibling_exe("obuntu-win.exe");
-                let _ = Command::new("powershell.exe")
-                    .args([
-                        "-NoExit",
-                        "-Command",
-                        &format!("& '{}' update --live-only", cli.display()),
-                    ])
+                let _ = Command::new("wt.exe")
+                    .args(["--", &cli.display().to_string(), "update", "--live-only"])
                     .spawn();
             }
             "hotswap_obuntu" => {
@@ -2915,10 +2883,18 @@ fn launch_dock_pin(pin: &DockPin) {
             .arg("--setup")
             .spawn();
     } else if !pin.cmd.trim().is_empty() {
-        let _ = Command::new("cmd.exe")
-            .args(["/C", &pin.cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let op_w = to_wide("open");
+        let tgt_w = to_wide(pin.cmd.trim());
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                tgt_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOW,
+            );
+        }
     }
 }
 

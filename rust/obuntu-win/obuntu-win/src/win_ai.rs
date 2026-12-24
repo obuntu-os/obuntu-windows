@@ -120,25 +120,14 @@ pub fn check_windows_ai_status() -> WindowsAiStatus {
         "DisableCocreator",
     ) == Some(1);
 
-    // Query installed Windows AI AppX packages cleanly
+    // Query installed Windows AI AppX packages natively from Windows AppModel Registry (<1 ms, zero PowerShell!)
+    let installed = crate::win_native::list_installed_appx_names_native();
     let mut remaining = Vec::new();
-    let lit = WINDOWS_AI_APPX_PACKAGES
-        .iter()
-        .map(|p| format!("'{}'", p.replace('\'', "")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let ps = format!(
-        "@({lit}) | ForEach-Object {{ $p = Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue; if ($p) {{ $p.Name }} }}"
-    );
-    if let Ok(out) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let s = line.trim();
-            if !s.is_empty() && !remaining.iter().any(|r| r == s) {
-                remaining.push(s.to_string());
+    for pkg in WINDOWS_AI_APPX_PACKAGES {
+        let low = pkg.to_ascii_lowercase();
+        if let Some(hit) = installed.iter().find(|n| n.to_ascii_lowercase() == low || n.to_ascii_lowercase().contains(&low)) {
+            if !remaining.iter().any(|r| r == hit) {
+                remaining.push(hit.clone());
             }
         }
     }
@@ -1405,40 +1394,32 @@ pub fn collect_diagnose_report() -> DiagnoseReport {
     let security_checks = run_audit();
     let windows_ai = check_windows_ai_status();
 
-    let ps_diag = r#"
-        $sh = @(Get-Process -Name 'obuntu-win-shell' -ErrorAction SilentlyContinue).Count
-        $wm = @(Get-Process -Name 'obuntu-win-wm' -ErrorAction SilentlyContinue).Count
-        $wd = [bool](Get-ScheduledTask -TaskName 'ObuntuWinShellWatchdog' -ErrorAction SilentlyContinue)
-        $errs = @(Get-WinEvent -FilterHashtable @{LogName=@('Application','System'); Level=2; StartTime=(Get-Date).AddHours(-24)} -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object {
-            "$($_.TimeCreated.ToString('HH:mm:ss')) [$($_.ProviderName)] $(($_.Message -replace '\s+',' ').Substring(0, [Math]::Min(140, ($_.Message -replace '\s+',' ').Length)))"
-        })
-        [PSCustomObject]@{ shell=$sh; wm=$wm; watchdog=$wd; errors=$errs } | ConvertTo-Json -Compress
-    "#;
-    let mut shell_processes = 0usize;
-    let mut wm_processes = 0usize;
-    let mut watchdog_registered = false;
+    // Pure native Win32 process counts + schtasks + wevtutil error scan (zero PowerShell!)
+    let shell_processes = crate::win_native::count_processes_by_exe("obuntu-win-shell.exe");
+    let wm_processes = crate::win_native::count_processes_by_exe("obuntu-win-wm.exe");
+    let watchdog_registered = crate::win_native::scheduled_task_exists_native("ObuntuWinShellWatchdog");
     let mut recent_event_errors = Vec::new();
-
-    if let Ok(out) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_diag])
+    if let Ok(o) = Command::new("wevtutil.exe")
+        .args([
+            "qe",
+            "System",
+            "/q:*[System[(Level=2)]]",
+            "/c:12",
+            "/rd:true",
+            "/f:xml",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        if let Ok(v) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout)) {
-            shell_processes = v["shell"].as_u64().unwrap_or(0) as usize;
-            wm_processes = v["wm"].as_u64().unwrap_or(0) as usize;
-            watchdog_registered = v["watchdog"].as_bool().unwrap_or(false);
-            if let Some(arr) = v["errors"].as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let (safe, _) = redact_secrets(s);
-                        recent_event_errors.push(safe);
-                    }
-                }
-            } else if let Some(s) = v["errors"].as_str() {
-                let (safe, _) = redact_secrets(s);
-                recent_event_errors.push(safe);
-            }
+        let entries = obuntu_win_core::win_utils::parse_wevtutil_xml(
+            &String::from_utf8_lossy(&o.stdout),
+            "System",
+        );
+        for e in entries {
+            let ts = e.time_created.get(11..19).unwrap_or(&e.time_created);
+            let msg: String = e.message.chars().take(140).collect();
+            let (safe, _) = redact_secrets(&format!("{ts} [{}] {msg}", e.provider));
+            recent_event_errors.push(safe);
         }
     }
 

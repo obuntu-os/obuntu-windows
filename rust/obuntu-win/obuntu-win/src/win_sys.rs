@@ -7,12 +7,12 @@
 //! - Live `bloat-audit` scanning remaining reclaimable RAM, `svchost`, AutoLoggers, services,
 //!   `Windows.edb`, caches, `hiberfil.sys`, `pagefile.sys`, and superseded OEM DriverStore packages.
 
-use crate::win_ops;
+use crate::{win_native, win_ops};
 use obuntu_win_core::driver_prune::{parse_pnputil_drivers, plan_superseded_drivers};
 use obuntu_win_core::manifests::{Profile, ServicesManifest};
 use obuntu_win_core::subsystems::{
-    parse_netsh_wlan_interfaces, parse_powercfg_active_scheme, AudioStatus, BloatAuditReport,
-    CombinedSysStatus, NetworkStatus, PowerStatus,
+    parse_netsh_wlan_interfaces, AudioStatus, BloatAuditReport, CombinedSysStatus, NetworkStatus,
+    PowerStatus,
 };
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -234,14 +234,7 @@ pub fn query_power_status() -> PowerStatus {
         (None, true, false, None)
     };
 
-    let active_scheme = Command::new("powercfg.exe")
-        .arg("/getactivescheme")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_powercfg_active_scheme(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_else(|| "balanced".into());
+    let active_scheme = win_native::get_active_power_scheme_native();
 
     PowerStatus {
         battery_pct,
@@ -253,21 +246,7 @@ pub fn query_power_status() -> PowerStatus {
 }
 
 pub fn set_power_scheme(profile: &str) -> Result<PowerStatus, String> {
-    let guid = match profile.trim().to_ascii_lowercase().as_str() {
-        "saver" | "powersaver" | "low" => "a1841308-3541-4fab-bc81-f71556f20b4a",
-        "performance" | "high" | "perf" => "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
-        "balanced" | "normal" => "381b4222-f694-41f0-9685-ff5bb260df2e",
-        other => return Err(format!("unknown power profile '{other}' (use balanced|performance|saver)")),
-    };
-    let ok = Command::new("powercfg.exe")
-        .args(["/setactive", guid])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        return Err(format!("powercfg /setactive {guid} failed (plan may not exist on this Modern Standby host)"));
-    }
+    win_native::set_active_power_scheme_native(profile)?;
     Ok(query_power_status())
 }
 

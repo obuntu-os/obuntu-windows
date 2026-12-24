@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-pub const WORKSPACE_COUNT: u8 = 9;
+pub const WORKSPACE_COUNT: u8 = 10;
 pub const DEFAULT_TOP_BAR_HEIGHT: i32 = 24;
 pub const DEFAULT_GAPS_IN: i32 = 4;
 pub const DEFAULT_GAPS_OUT: i32 = 8;
@@ -100,6 +100,16 @@ impl Default for LayoutConfig {
 /// Computes Hyprland Dwindle (alternating horizontal/vertical spiral split) rectangles
 /// for `windows` inside `work_area`.
 pub fn solve_dwindle(windows: &[u64], work_area: Rect, cfg: LayoutConfig) -> Vec<(u64, Rect)> {
+    solve_dwindle_with_flip(windows, work_area, cfg, false)
+}
+
+/// Computes Hyprland Dwindle rectangles with optional `flip_primary` (Super+J `togglesplit`).
+pub fn solve_dwindle_with_flip(
+    windows: &[u64],
+    work_area: Rect,
+    cfg: LayoutConfig,
+    flip_primary: bool,
+) -> Vec<(u64, Rect)> {
     if windows.is_empty() {
         return Vec::new();
     }
@@ -113,7 +123,12 @@ pub fn solve_dwindle(windows: &[u64], work_area: Rect, cfg: LayoutConfig) -> Vec
             out.push((wid, rem));
             break;
         }
-        let split_horizontal = rem.width >= rem.height;
+        let natural_horizontal = rem.width >= rem.height;
+        let split_horizontal = if flip_primary {
+            !natural_horizontal
+        } else {
+            natural_horizontal
+        };
         if split_horizontal {
             let half = (rem.width - cfg.gaps_in) / 2;
             let left = Rect::new(rem.x, rem.y, half.max(1), rem.height);
@@ -129,6 +144,38 @@ pub fn solve_dwindle(windows: &[u64], work_area: Rect, cfg: LayoutConfig) -> Vec
         }
     }
     out
+}
+
+/// Computes Aero Snap target rectangle for a named snap zone inside `work_area`.
+pub fn solve_snap_zone(zone: &str, work_area: Rect, gaps_out: i32, gaps_in: i32) -> Option<Rect> {
+    let usable = work_area.inset(gaps_out, gaps_out, gaps_out, gaps_out);
+    let half_w = ((usable.width - gaps_in) / 2).max(1);
+    let half_h = ((usable.height - gaps_in) / 2).max(1);
+    let right_x = usable.x + half_w + gaps_in;
+    let right_w = (usable.width - half_w - gaps_in).max(1);
+    let bottom_y = usable.y + half_h + gaps_in;
+    let bottom_h = (usable.height - half_h - gaps_in).max(1);
+
+    match zone.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(Rect::new(usable.x, usable.y, half_w, usable.height)),
+        "right" => Some(Rect::new(right_x, usable.y, right_w, usable.height)),
+        "maximize" | "max" | "full" => Some(usable),
+        "center" | "centre" => {
+            let cw = (usable.width * 70 / 100).max(640).min(usable.width);
+            let ch = (usable.height * 72 / 100).max(420).min(usable.height);
+            Some(Rect::new(
+                usable.x + (usable.width - cw) / 2,
+                usable.y + (usable.height - ch) / 2,
+                cw,
+                ch,
+            ))
+        }
+        "top-left" | "tl" => Some(Rect::new(usable.x, usable.y, half_w, half_h)),
+        "top-right" | "tr" => Some(Rect::new(right_x, usable.y, right_w, half_h)),
+        "bottom-left" | "bl" => Some(Rect::new(usable.x, bottom_y, half_w, bottom_h)),
+        "bottom-right" | "br" => Some(Rect::new(right_x, bottom_y, right_w, bottom_h)),
+        _ => None,
+    }
 }
 
 /// Computes Master-Stack tiling rectangles (1 primary master on left, stack on right).
@@ -166,6 +213,85 @@ pub fn solve_master(windows: &[u64], work_area: Rect, cfg: LayoutConfig) -> Vec<
     out
 }
 
+/// Detects an Aero Snap zone & human label when dragging a window's cursor inside `work_area`.
+/// Uses 16px edges and 48px corner zones matching Obuntu Linux's magnetic snap feel.
+pub fn detect_edge_snap_zone(
+    cursor_x: i32,
+    cursor_y: i32,
+    work_area: Rect,
+) -> Option<(&'static str, &'static str)> {
+    let edge = 16;
+    let corner = 48;
+    let left = work_area.x;
+    let right = work_area.x + work_area.width;
+    let top = work_area.y;
+    let bottom = work_area.y + work_area.height;
+
+    if cursor_x < left - 4 || cursor_x > right + 4 || cursor_y < top - 32 || cursor_y > bottom + 48 {
+        return None;
+    }
+
+    let near_left = cursor_x <= left + edge;
+    let near_right = cursor_x >= right - edge;
+    let near_top = cursor_y <= top + edge;
+    let near_bottom = cursor_y >= bottom - edge;
+
+    if (near_left && cursor_y <= top + corner) || (near_top && cursor_x <= left + corner) {
+        return Some(("top-left", "Top Left"));
+    }
+    if (near_right && cursor_y <= top + corner) || (near_top && cursor_x >= right - corner) {
+        return Some(("top-right", "Top Right"));
+    }
+    if (near_left && cursor_y >= bottom - corner) || (near_bottom && cursor_x <= left + corner) {
+        return Some(("bottom-left", "Bottom Left"));
+    }
+    if (near_right && cursor_y >= bottom - corner) || (near_bottom && cursor_x >= right - corner) {
+        return Some(("bottom-right", "Bottom Right"));
+    }
+    if near_left {
+        return Some(("left", "Left Half"));
+    }
+    if near_right {
+        return Some(("right", "Right Half"));
+    }
+    if near_top {
+        return Some(("maximize", "Maximize"));
+    }
+    None
+}
+
+/// Finds the nearest monitor index in `dir` from `current_idx` among monitor rectangles.
+pub fn find_neighbor_monitor(monitors: &[Rect], current_idx: usize, dir: Direction) -> Option<usize> {
+    let cur = monitors.get(current_idx)?;
+    let (cx, cy) = cur.center();
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, r) in monitors.iter().enumerate() {
+        if idx == current_idx {
+            continue;
+        }
+        let (rx, ry) = r.center();
+        let dx = (rx - cx) as i64;
+        let dy = (ry - cy) as i64;
+        let valid = match dir {
+            Direction::Left => dx < 0,
+            Direction::Right => dx > 0,
+            Direction::Up => dy < 0,
+            Direction::Down => dy > 0,
+        };
+        if !valid {
+            continue;
+        }
+        let score = match dir {
+            Direction::Left | Direction::Right => dx.abs() + dy.abs() * 3,
+            Direction::Up | Direction::Down => dy.abs() + dx.abs() * 3,
+        };
+        if best.map_or(true, |(bs, _)| score < bs) {
+            best = Some((score, idx));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// Finds the nearest tiled neighbor in `direction` from `focused_id`.
 pub fn find_neighbor(placements: &[(u64, Rect)], focused_id: u64, dir: Direction) -> Option<u64> {
     let (_, cur) = placements.iter().find(|(id, _)| *id == focused_id)?;
@@ -200,19 +326,23 @@ pub fn find_neighbor(placements: &[(u64, Rect)], focused_id: u64, dir: Direction
     best.map(|(_, id)| id)
 }
 
-/// Manages 9 virtual workspaces, scratchpad, floating/fullscreen flags, and layout state.
+/// Manages 9 virtual workspaces, scratchpad, floating/pinned/fullscreen flags, and layout state.
 #[derive(Debug, Clone)]
 pub struct WorkspaceManager {
     pub active_workspace: u8,
+    pub previous_workspace: u8,
     pub layout: LayoutMode,
     pub config: LayoutConfig,
     pub workspaces: BTreeMap<u8, Vec<u64>>,
     pub scratchpad: Vec<u64>,
     pub scratchpad_visible: bool,
     pub floating: HashSet<u64>,
+    pub pinned: HashSet<u64>,
     pub fullscreen: Option<u64>,
     pub focused: Option<u64>,
     pub show_desktop: bool,
+    pub gaps_disabled: bool,
+    pub dwindle_flipped: bool,
 }
 
 impl Default for WorkspaceManager {
@@ -223,15 +353,19 @@ impl Default for WorkspaceManager {
         }
         Self {
             active_workspace: 1,
+            previous_workspace: 1,
             layout: LayoutMode::Dwindle,
             config: LayoutConfig::default(),
             workspaces,
             scratchpad: Vec::new(),
             scratchpad_visible: false,
             floating: HashSet::new(),
+            pinned: HashSet::new(),
             fullscreen: None,
             focused: None,
             show_desktop: false,
+            gaps_disabled: false,
+            dwindle_flipped: false,
         }
     }
 }
@@ -253,6 +387,7 @@ impl WorkspaceManager {
         }
         self.scratchpad.retain(|&w| w != id);
         self.floating.remove(&id);
+        self.pinned.remove(&id);
         if self.fullscreen == Some(id) {
             self.fullscreen = None;
         }
@@ -315,6 +450,7 @@ impl WorkspaceManager {
         if !(1..=WORKSPACE_COUNT).contains(&target) || target == self.active_workspace {
             return false;
         }
+        self.previous_workspace = self.active_workspace;
         self.active_workspace = target;
         self.fullscreen = None;
         self.show_desktop = false;
@@ -322,6 +458,35 @@ impl WorkspaceManager {
             .workspaces
             .get(&target)
             .and_then(|l| l.last().copied());
+        true
+    }
+
+    pub fn switch_previous_workspace(&mut self) -> bool {
+        let prev = self.previous_workspace;
+        self.switch_workspace(prev)
+    }
+
+    pub fn move_window_to_workspace_silent(&mut self, id: u64, target: u8) -> bool {
+        if !(1..=WORKSPACE_COUNT).contains(&target) {
+            return false;
+        }
+        if let Some(old_ws) = self.find_window_workspace(id) {
+            if old_ws == target {
+                return false;
+            }
+            if let Some(list) = self.workspaces.get_mut(&old_ws) {
+                list.retain(|&w| w != id);
+            }
+        }
+        if let Some(dst) = self.workspaces.get_mut(&target) {
+            dst.push(id);
+        }
+        if self.focused == Some(id) && target != self.active_workspace {
+            self.focused = self
+                .workspaces
+                .get(&self.active_workspace)
+                .and_then(|l| l.last().copied());
+        }
         true
     }
 
@@ -350,8 +515,60 @@ impl WorkspaceManager {
             self.floating.insert(id);
             true
         } else {
+            self.pinned.remove(&id);
             false
         }
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> bool {
+        if !self.pinned.remove(&id) {
+            self.floating.insert(id);
+            self.pinned.insert(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_float_pin(&mut self, id: u64) -> bool {
+        if self.pinned.contains(&id) {
+            self.pinned.remove(&id);
+            self.floating.remove(&id);
+            false
+        } else {
+            self.floating.insert(id);
+            self.pinned.insert(id);
+            true
+        }
+    }
+
+    pub fn toggle_gaps(&mut self) -> bool {
+        self.gaps_disabled = !self.gaps_disabled;
+        self.gaps_disabled
+    }
+
+    pub fn toggle_split(&mut self) -> bool {
+        self.dwindle_flipped = !self.dwindle_flipped;
+        self.dwindle_flipped
+    }
+
+    pub fn cycle_focus(&mut self, reverse: bool) -> Option<u64> {
+        let list = self.active_workspace_windows();
+        if list.is_empty() {
+            return None;
+        }
+        let next = match self.focused.and_then(|f| list.iter().position(|&id| id == f)) {
+            Some(idx) => {
+                if reverse {
+                    if idx == 0 { list[list.len() - 1] } else { list[idx - 1] }
+                } else {
+                    list[(idx + 1) % list.len()]
+                }
+            }
+            None => list[0],
+        };
+        self.focused = Some(next);
+        Some(next)
     }
 
     pub fn toggle_fullscreen(&mut self, id: u64) -> bool {
@@ -398,9 +615,14 @@ impl WorkspaceManager {
             }
         }
         let tiled = self.active_tiled_windows();
+        let mut cfg = self.config;
+        if self.gaps_disabled {
+            cfg.gaps_in = 0;
+            cfg.gaps_out = 0;
+        }
         match self.layout {
-            LayoutMode::Dwindle => solve_dwindle(&tiled, work_area, self.config),
-            LayoutMode::Master => solve_master(&tiled, work_area, self.config),
+            LayoutMode::Dwindle => solve_dwindle_with_flip(&tiled, work_area, cfg, self.dwindle_flipped),
+            LayoutMode::Master => solve_master(&tiled, work_area, cfg),
             LayoutMode::Floating => Vec::new(),
         }
     }
@@ -414,6 +636,11 @@ impl WorkspaceManager {
         if self.scratchpad_visible {
             out.extend(self.scratchpad.iter().copied());
         }
+        for &pid in &self.pinned {
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
         out
     }
 
@@ -421,11 +648,19 @@ impl WorkspaceManager {
         let mut out = Vec::new();
         for (&ws, list) in &self.workspaces {
             if self.show_desktop || ws != self.active_workspace {
-                out.extend(list.iter().copied());
+                for &id in list {
+                    if self.show_desktop || !self.pinned.contains(&id) {
+                        out.push(id);
+                    }
+                }
             }
         }
         if self.show_desktop || !self.scratchpad_visible {
-            out.extend(self.scratchpad.iter().copied());
+            for &id in &self.scratchpad {
+                if self.show_desktop || !self.pinned.contains(&id) {
+                    out.push(id);
+                }
+            }
         }
         out
     }

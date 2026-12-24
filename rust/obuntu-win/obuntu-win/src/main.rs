@@ -3,9 +3,15 @@
 #[cfg(windows)]
 mod win_ai;
 #[cfg(windows)]
+mod win_boot;
+#[cfg(windows)]
+mod win_greeter;
+#[cfg(windows)]
 mod win_index;
 #[cfg(windows)]
 mod win_linux;
+#[cfg(windows)]
+mod win_native;
 #[cfg(windows)]
 mod win_ops;
 #[cfg(windows)]
@@ -46,6 +52,10 @@ USAGE:
   obuntu-win update|patch [--check|--apply|--live-only|--stage-only|--obuntu-only|--apply-staged|--watch-staged|--restart-apps|--bar-chip|--install-task|--uninstall-task] [--hotswap-dir <root> <ver>] [--reload-drivers <class>] [--restart-service <svc>] [--active-hours START-END] [--dry-run] [--json]
   obuntu-win sys status|audio|power|network [args...] [--json]
   obuntu-win bloat-audit [--json]
+  obuntu-win boot-audit [--json]
+  obuntu-win boot-optimize [--dry-run] [--json]
+  obuntu-win lockscreen status|apply [--theme <id>] [--dry-run] [--json]
+  obuntu-win greeter status|apply|install-experimental|uninstall [--dry-run] [--json]
   obuntu-win startup list|disable <name>|enable <name>|prune-bloat [--dry-run] [--json]
   obuntu-win logs [errors|system|application|security] [--limit N] [--json]
   obuntu-win display list|brightness [0..100]|night-light [on|off|deep|<K>] [--json]
@@ -623,6 +633,64 @@ fn main() {
             #[cfg(not(windows))]
             {
                 println!("[linux] sys (native Core Audio WASAPI / Power / Network JSON backend for Quickshell .qml) runs on Windows");
+            }
+        }
+        "boot-audit" => {
+            #[cfg(windows)]
+            {
+                win_boot::boot_audit_cli(as_json);
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] boot-audit inspects Diagnostics-Performance Event 100/101/102/103/106/109 on Windows");
+            }
+        }
+        "boot-optimize" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_boot::boot_optimize_cli(dry_run, as_json) {
+                    eprintln!("boot-optimize error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let svcs = ServicesManifest::embedded().unwrap();
+                println!(
+                    "[linux-dry-run] boot-optimize: {} delayed-autostart candidates, {} telemetry AutoLoggers, {} bloat tasks",
+                    svcs.safe_boot_delayed_services().len(),
+                    svcs.safe_autologgers().len(),
+                    svcs.scheduled_tasks_disable.len()
+                );
+            }
+        }
+        "lockscreen" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_greeter::lockscreen_cli(&args, dry_run, as_json) {
+                    eprintln!("lockscreen error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux-dry-run] lockscreen: {} Winlogon-safe Lock/LogonUI policies (Windows Hello/PIN/BitLocker 100% preserved)",
+                    obuntu_win_core::boot_greeter::OBUNTU_LOCKSCREEN_DWORD_POLICIES.len()
+                );
+            }
+        }
+        "greeter" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_greeter::greeter_cli(&args, dry_run, as_json) {
+                    eprintln!("greeter error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] greeter status|apply|install-experimental|uninstall runs on Windows");
             }
         }
         "bloat-audit" => {
@@ -1261,8 +1329,10 @@ fn main() {
                     let _ = win_linux::purge_wsl(dry_run);
                 }
                 let _ = win_ops::run_privacy_and_hardening(false, dry_run);
+                let _ = win_boot::run_boot_optimize(dry_run);
                 let _ = win_ops::apply_theme(&theme_id, dry_run);
                 win_ops::install_obuntu_wallpapers_and_fonts(&theme_id, true, true, dry_run);
+                let _ = win_greeter::apply_obuntu_lockscreen(Some(&theme_id), dry_run);
                 let kill_now = shell_mode == "replace";
                 if let Err(e) = win_ops::configure_shell_mode(&shell_mode, &bin_dir, kill_now, dry_run) {
                     eprintln!("shell error: {e}");

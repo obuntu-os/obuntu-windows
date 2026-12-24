@@ -108,6 +108,8 @@ pub struct ServicesManifest {
     #[serde(default)]
     pub oem_bloat_services_disable: Vec<String>,
     #[serde(default)]
+    pub boot_delayed_services: Vec<String>,
+    #[serde(default)]
     pub safe_capabilities_remove: Vec<String>,
     #[serde(default)]
     pub safe_optional_features_remove: Vec<String>,
@@ -143,6 +145,14 @@ impl ServicesManifest {
 
     pub fn safe_oem_services(&self) -> Vec<&str> {
         self.oem_bloat_services_disable
+            .iter()
+            .filter(|s| !self.is_protected(s))
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn safe_boot_delayed_services(&self) -> Vec<&str> {
+        self.boot_delayed_services
             .iter()
             .filter(|s| !self.is_protected(s))
             .map(String::as_str)

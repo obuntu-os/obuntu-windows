@@ -5,6 +5,7 @@
 //! fuzzy launcher scoring, and footprint delta math) is verified cross-platform.
 
 pub mod ai_control;
+pub mod boot_greeter;
 pub mod browsers;
 pub mod driver_prune;
 pub mod flea_compat;

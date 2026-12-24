@@ -11,7 +11,7 @@
 //! - `service`: Guarded service inspector/controller enforcing `protected_never_touch`
 //!   (replaces `services.msc` / MMC.exe)
 
-use crate::win_ops;
+use crate::{win_native, win_ops};
 use obuntu_win_core::manifests::ServicesManifest;
 use obuntu_win_core::win_utils::{
     build_kelvin_gamma_ramp, decode_startup_approved, encode_startup_approved,
@@ -448,28 +448,14 @@ pub fn display_cli(args: &[String], as_json: bool) -> Result<(), String> {
             let val = args.get(2).and_then(|v| v.parse::<u8>().ok());
             if let Some(pct) = val {
                 let clamped = pct.min(100);
-                let ps = format!(
-                    "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={clamped}}} | Out-Null"
-                );
-                let ok = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let ok = win_native::set_monitor_brightness_native(clamped);
                 if as_json {
                     println!("{}", serde_json::json!({ "brightness_pct": clamped, "ok": ok }));
                 } else {
-                    println!("[display] Brightness -> {clamped}% (ok={ok}).");
+                    println!("[display] Brightness -> {clamped}% (ok={ok}, native WMI-COM/DXVA2).");
                 }
             } else {
-                let ps = "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness";
-                let cur = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u8>().ok());
+                let cur = win_native::get_monitor_brightness_native();
                 if as_json {
                     println!("{}", serde_json::json!({ "brightness_pct": cur }));
                 } else {

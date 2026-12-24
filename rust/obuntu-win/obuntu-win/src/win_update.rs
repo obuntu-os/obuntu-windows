@@ -572,23 +572,8 @@ pub fn detect_hotpatch_eligibility() -> (String, HotpatchEligibility, bool) {
         format!("{prod} ({ed_id}, Build {build})")
     };
 
-    // Query VBS & HVCI via Win32_DeviceGuard (read-only)
-    let ps_dg = "$dg = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard -ErrorAction SilentlyContinue; \
-                 if ($dg) { \"$($dg.VirtualizationBasedSecurityStatus)|$(($dg.SecurityServicesRunning -join ','))\" }";
-    let (vbs_running, hvci_enabled) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", ps_dg])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let mut parts = s.split('|');
-            let vbs_st = parts.next()?.trim().parse::<u32>().ok()?;
-            let svcs = parts.next().unwrap_or("");
-            let hvci = svcs.split(',').any(|x| x.trim() == "2");
-            Some((Some(vbs_st == 2), Some(hvci)))
-        })
-        .unwrap_or((None, None));
+    // Query VBS & HVCI natively via Registry (0 ms, zero PowerShell!)
+    let (vbs_running, hvci_enabled) = crate::win_native::query_device_guard_native();
 
     let allow_hotpatch = reg_query_dword(
         r"HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Update",
@@ -603,34 +588,22 @@ pub fn detect_hotpatch_eligibility() -> (String, HotpatchEligibility, bool) {
 }
 
 fn query_defender_layer() -> LiveLayerStatus {
-    let ps = "$st = Get-MpComputerStatus -ErrorAction SilentlyContinue; \
-              if ($st) { \"$($st.AntivirusSignatureVersion)|$($st.AntivirusSignatureAge)|$($st.RealTimeProtectionEnabled)\" }";
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    if let Ok(o) = out {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let parts: Vec<&str> = s.split('|').collect();
-        if parts.len() >= 3 && !parts[0].is_empty() {
-            let ver = parts[0].trim();
-            let age = parts[1].trim().parse::<u32>().unwrap_or(0);
-            let rt = parts[2].trim().eq_ignore_ascii_case("true");
-            let stale = age >= 2;
-            return LiveLayerStatus {
-                status: if !rt {
-                    "attention".into()
-                } else if stale {
-                    "stale".into()
-                } else {
-                    "live_patched".into()
-                },
-                summary: format!("v{ver} ({age}d old · RT {})", if rt { "ON" } else { "OFF" }),
-                available: usize::from(stale),
-                applied_live: 0,
-                staged_running: 0,
-            };
-        }
+    // Pure native Registry read (<1 ms, zero PowerShell!)
+    if let Some((ver, age, rt)) = crate::win_native::query_defender_status_native() {
+        let stale = age >= 2;
+        return LiveLayerStatus {
+            status: if !rt {
+                "attention".into()
+            } else if stale {
+                "stale".into()
+            } else {
+                "live_patched".into()
+            },
+            summary: format!("v{ver} ({age}d old · RT {})", if rt { "ON" } else { "OFF" }),
+            available: usize::from(stale),
+            applied_live: 0,
+            staged_running: 0,
+        };
     }
     LiveLayerStatus {
         status: "live_patched".into(),
@@ -652,26 +625,12 @@ fn sync_defender_live(dry_run: bool) -> (bool, String) {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
-            // Exit code 0 = updated/current, 2 = already up-to-date
             if o.status.success() || o.status.code() == Some(2) {
-                return (true, "Defender intelligence synced live (0 reboots)".into());
+                return (true, "Defender intelligence synced live via MpCmdRun.exe (0 reboots)".into());
             }
         }
     }
-    let ok = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", "Update-MpSignature -ErrorAction SilentlyContinue"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    (
-        ok,
-        if ok {
-            "Defender intelligence synced via Update-MpSignature (0 reboots)".into()
-        } else {
-            "Defender signature sync skipped (offline or requires elevation)".into()
-        },
-    )
+    (false, "Defender signature sync skipped (offline or requires elevation)".into())
 }
 
 fn trigger_msix_store_scan(dry_run: bool) -> bool {
@@ -983,49 +942,11 @@ fn scan_winget_updates() -> Vec<PendingAppUpdate> {
 }
 
 fn graceful_close_pids(pids: &[u32]) {
-    if pids.is_empty() {
-        return;
-    }
-    let list = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    // Graceful WM_CLOSE via CloseMainWindow() — lets the app save state cleanly (never TerminateProcess!)
-    let ps = format!(
-        "foreach ($id in @({list})) {{ $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) {{ [void]$p.CloseMainWindow() }} }}; \
-         Start-Sleep -Seconds 3"
-    );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    crate::win_native::graceful_close_pids_native(pids);
 }
 
 fn capture_exe_paths_for_pids(pids: &[u32]) -> Vec<String> {
-    if pids.is_empty() {
-        return Vec::new();
-    }
-    let list = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let ps = format!(
-        "foreach ($id in @({list})) {{ $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p -and $p.Path) {{ $p.Path }} }}"
-    );
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+    crate::win_native::capture_exe_paths_native(pids)
 }
 
 /// Applies updates for ALL discovered apps — handling running apps safely without killing unsaved work:
@@ -1326,23 +1247,7 @@ pub fn hot_swap_app_junction(
     let backup = app_root.join(format!("current.old.{ts}"));
     let _ = std::fs::remove_dir(&staged);
 
-    let mk = Command::new("cmd.exe")
-        .args([
-            "/C",
-            "mklink",
-            "/J",
-            &staged.display().to_string(),
-            &target.display().to_string(),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("mklink /J failed: {e}"))?;
-    if !mk.status.success() {
-        return Err(format!(
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&mk.stderr).trim()
-        ));
-    }
+    crate::win_native::create_ntfs_junction_native(&staged, &target)?;
 
     let cur_w = to_wide(&current.display().to_string());
     let stg_w = to_wide(&staged.display().to_string());
@@ -1393,24 +1298,18 @@ pub fn install_live_patch_task(dry_run: bool) -> Result<(), String> {
         );
         return Ok(());
     }
-    let exe_esc = exe_path.display().to_string().replace('\'', "''");
-    let ps = format!(
-        "$a = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument 'update --check --apply-staged'; \
-         $t1 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
-         $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Hours 4); \
-         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew; \
-         Register-ScheduledTask -TaskName 'ObuntuWinLivePatchTask' -Action $a -Trigger @($t1,$t2) -Settings $s -Force | Out-Null"
+    // Native Task Scheduler 1.2 XML with 3-minute logon delay (PT3M) so logon stays <1s (zero PowerShell!)
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".into());
+    let xml = obuntu_win_core::boot_greeter::build_live_patch_task_xml(
+        &user,
+        &exe_path.display().to_string(),
+        "update --check --apply-staged",
     );
-    let ok = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let ok = crate::win_native::register_scheduled_task_xml("ObuntuWinLivePatchTask", &xml);
     if !ok {
-        return Err("Register-ScheduledTask ObuntuWinLivePatchTask failed".into());
+        return Err("schtasks /Create ObuntuWinLivePatchTask failed".into());
     }
-    println!("[update] Registered zero-idle-RAM background task 'ObuntuWinLivePatchTask' (every 4h).");
+    println!("[update] Registered zero-idle-RAM background task 'ObuntuWinLivePatchTask' (PT3M logon delay + every 4h, zero PowerShell).");
     Ok(())
 }
 
@@ -1419,38 +1318,28 @@ pub fn uninstall_live_patch_task(dry_run: bool) -> Result<(), String> {
         println!("[dry-run] Would remove Scheduled Task 'ObuntuWinLivePatchTask'");
         return Ok(());
     }
-    let _ = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Unregister-ScheduledTask -TaskName 'ObuntuWinLivePatchTask' -Confirm:$false -ErrorAction SilentlyContinue",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let _ = crate::win_native::delete_scheduled_task_native("ObuntuWinLivePatchTask");
     println!("[update] Removed Scheduled Task 'ObuntuWinLivePatchTask'.");
     Ok(())
 }
 
 /// Soft-reloads non-boot PnP device drivers (Display, Net, Bluetooth, MEDIA, HIDClass, etc.)
-/// via `pnputil /restart-device` without rebooting the Windows kernel.
+/// via `pnputil /restart-device` without rebooting the Windows kernel (zero PowerShell!).
 pub fn soft_reload_pnp_drivers(class_name: &str, dry_run: bool) -> Result<usize, String> {
     if !obuntu_win_core::updates::is_safe_live_reload_driver_class(class_name) {
         return Err(format!(
             "Refusing to live-reload PnP class '{class_name}': only non-boot classes (Display, Net, Bluetooth, MEDIA, AudioEndpoint, HIDClass, Camera, USB) are permitted."
         ));
     }
-    let ps = format!(
-        "Get-PnpDevice -Class '{class_name}' -Status OK -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InstanceId"
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps])
+    let out = Command::new("pnputil.exe")
+        .args(["/enum-devices", "/connected", "/class", class_name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Get-PnpDevice failed: {e}"))?;
-    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .map_err(|e| format!("pnputil /enum-devices failed: {e}"))?;
+    let ids: Vec<String> = obuntu_win_core::win_phase5_core::parse_pnputil_devices(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .filter(|d| d.status.eq_ignore_ascii_case("Started"))
+        .map(|d| d.instance_id)
         .collect();
     if dry_run {
         println!(
@@ -1475,7 +1364,7 @@ pub fn soft_reload_pnp_drivers(class_name: &str, dry_run: bool) -> Result<usize,
     Ok(reloaded)
 }
 
-/// Live-restarts a user-mode service cleanly, strictly refusing to stop protected security/kernel services.
+/// Live-restarts a user-mode service cleanly via Win32 SCM (zero PowerShell!), strictly refusing protected services.
 pub fn restart_safe_user_service(service_name: &str, dry_run: bool) -> Result<(), String> {
     let manifest = obuntu_win_core::manifests::ServicesManifest::embedded()?;
     if manifest.is_protected(service_name) {
@@ -1487,20 +1376,8 @@ pub fn restart_safe_user_service(service_name: &str, dry_run: bool) -> Result<()
         println!("[dry-run] Would live-restart user-mode service '{service_name}' (0 reboots)");
         return Ok(());
     }
-    let ok = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!("Restart-Service -Name '{}' -ErrorAction Stop", service_name.replace('\'', "''")),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        return Err(format!("Restart-Service '{service_name}' failed (may require elevation or service not installed)"));
-    }
-    println!("[update] Live-restarted service '{service_name}' (0 reboots).");
+    crate::win_native::restart_service_native(service_name)?;
+    println!("[update] Live-restarted service '{service_name}' natively via Win32 SCM (0 reboots).");
     Ok(())
 }
 

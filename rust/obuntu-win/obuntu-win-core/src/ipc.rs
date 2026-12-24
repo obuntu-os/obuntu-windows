@@ -18,10 +18,28 @@ pub struct WindowInfo {
     pub title: String,
     #[serde(default)]
     pub process_name: String,
+    #[serde(default)]
+    pub class_name: String,
     pub workspace: u8,
     pub focused: bool,
     #[serde(default)]
     pub minimized: bool,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,15 +60,43 @@ pub struct WmStateSnapshot {
 pub enum WmCommand {
     GetState,
     FocusWorkspace { workspace: u8 },
+    FocusPreviousWorkspace,
     SwitchWorkspaceRelative { delta: i8 },
     FocusWindow { hwnd: u64 },
+    BringToTop { hwnd: Option<u64> },
+    MoveWindowToWorkspace {
+        hwnd: Option<u64>,
+        workspace: u8,
+        #[serde(default)]
+        silent: bool,
+    },
     MinimizeWindow { hwnd: Option<u64> },
     RestoreLastMinimized,
+    RestoreAllMinimized,
     ToggleFullscreen,
     CloseActive,
+    CloseWindow { hwnd: u64 },
     CycleLayout,
     SetLayout { mode: LayoutMode },
     ToggleFloating,
+    TogglePin { hwnd: Option<u64> },
+    FloatPin { hwnd: Option<u64> },
+    SnapWindow { hwnd: Option<u64>, zone: String },
+    MoveFocus { direction: String },
+    SwapWindow { direction: String },
+    MoveWindowToMonitor { hwnd: Option<u64>, direction: String },
+    CycleNext {
+        #[serde(default)]
+        reverse: bool,
+    },
+    ResizeActive { dx: i32, dy: i32 },
+    ToggleSplit,
+    ToggleGaps,
+    ToggleScratchpad,
+    SendToScratchpad { hwnd: Option<u64> },
+    /// Temporarily pauses global hotkey interception while `ShortcutsPanel.qml` records new keys.
+    SetKeyCapture { enabled: bool, timeout_secs: u32 },
+    ReloadConfig,
     ReloadTheme { theme_id: String },
     ToggleShowDesktop,
     /// Zero-drop binary hot-swap reload: persists workspaces to `wm-hotreload.json` and exits with code 43.

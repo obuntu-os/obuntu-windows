@@ -1427,3 +1427,280 @@ fn phase8_super_hotkeys_extended_ipc_and_110_plus_qml_shims() {
     assert!(crate::linux_compat::NATIVE_LINUX_SHIMS.iter().any(|&(s, _)| s == "obuntu-pkg"));
     assert!(crate::linux_compat::NATIVE_LINUX_SHIMS.iter().any(|&(s, _)| s == "obuntu-win-tool"));
 }
+
+#[test]
+fn hyprland_parity_pin_snap_silent_move_gaps_and_extended_hotkeys() {
+    use crate::hotkeys::*;
+    use crate::layout::{solve_snap_zone, Rect, WorkspaceManager};
+
+    // 1. Pinned window stays visible across workspace switches and hides on show_desktop
+    let mut wm = WorkspaceManager::default();
+    wm.add_window(10);
+    wm.add_window(20);
+    assert!(wm.toggle_pin(20));
+    assert!(wm.floating.contains(&20));
+    assert!(wm.pinned.contains(&20));
+    assert!(wm.switch_workspace(2));
+    assert_eq!(wm.previous_workspace, 1);
+    assert!(wm.active_workspace_windows().contains(&20));
+    assert!(!wm.hidden_workspace_windows().contains(&20));
+    assert!(wm.hidden_workspace_windows().contains(&10));
+    assert!(wm.switch_previous_workspace());
+    assert_eq!(wm.active_workspace, 1);
+
+    // 2. Silent workspace move keeps current active workspace
+    assert!(wm.move_window_to_workspace_silent(10, 3));
+    assert_eq!(wm.active_workspace, 1);
+    assert_eq!(wm.find_window_workspace(10), Some(3));
+
+    // 3. Focus mode gaps toggle + dwindle split toggle
+    let wa = Rect::new(0, 24, 1920, 1000);
+    let mut wm2 = WorkspaceManager::default();
+    wm2.add_window(1);
+    wm2.add_window(2);
+    let normal = wm2.solve_active(wa);
+    assert_eq!(normal[0].1.x, 8);
+    assert!(wm2.toggle_gaps());
+    let nogaps = wm2.solve_active(wa);
+    assert_eq!(nogaps[0].1.x, 0);
+    assert_eq!(nogaps[0].1.width + nogaps[1].1.width, 1920);
+    assert!(wm2.toggle_split());
+    let flipped = wm2.solve_active(wa);
+    // Flipped splits top/bottom instead of left/right
+    assert_eq!(flipped[0].1.width, 1920);
+    assert_eq!(flipped[0].1.height, 500);
+
+    // 4. Aero Snap geometry
+    let left = solve_snap_zone("left", wa, 8, 4).expect("left snap");
+    let right = solve_snap_zone("right", wa, 8, 4).expect("right snap");
+    assert_eq!(left.x, 8);
+    assert_eq!(left.x + left.width + 4, right.x);
+    assert_eq!(right.x + right.width, 1920 - 8);
+    let max_r = solve_snap_zone("maximize", wa, 8, 4).expect("max snap");
+    assert_eq!(max_r, Rect::new(8, 32, 1904, 984));
+    assert!(solve_snap_zone("center", wa, 8, 4).is_some());
+
+    // 5. Extended IPC commands round-trip cleanly
+    for cmd in [
+        WmCommand::FocusPreviousWorkspace,
+        WmCommand::BringToTop { hwnd: Some(0xAA) },
+        WmCommand::MoveWindowToWorkspace { hwnd: None, workspace: 4, silent: true },
+        WmCommand::RestoreAllMinimized,
+        WmCommand::CloseWindow { hwnd: 0xBB },
+        WmCommand::TogglePin { hwnd: None },
+        WmCommand::FloatPin { hwnd: Some(0xCC) },
+        WmCommand::SnapWindow { hwnd: None, zone: "left".into() },
+        WmCommand::MoveFocus { direction: "l".into() },
+        WmCommand::SwapWindow { direction: "r".into() },
+        WmCommand::CycleNext { reverse: false },
+        WmCommand::ResizeActive { dx: 40, dy: 0 },
+        WmCommand::ToggleSplit,
+        WmCommand::ToggleGaps,
+        WmCommand::ToggleScratchpad,
+        WmCommand::SendToScratchpad { hwnd: None },
+        WmCommand::ReloadConfig,
+    ] {
+        let wire = encode_line(&cmd).expect("encode");
+        let back: WmCommand = decode_line(&wire).expect("decode");
+        assert_eq!(back, cmd);
+    }
+
+    // 6. Newly added canonical Super+* bindings & repeatable resize check
+    assert_eq!(match_super_hotkey(VK_LEFT, false, true, false), Some(HK_SNAP_LEFT));
+    assert_eq!(match_super_hotkey(VK_RIGHT, false, true, false), Some(HK_SNAP_RIGHT));
+    assert_eq!(match_super_hotkey(VK_UP, false, true, false), Some(HK_SNAP_MAX));
+    assert_eq!(match_super_hotkey(VK_DOWN, false, true, false), Some(HK_SNAP_CENTER));
+    assert_eq!(match_super_hotkey(VK_TAB, false, true, false), Some(HK_WS_PREV_USED));
+    assert_eq!(match_super_hotkey(b'O' as u32, false, false, false), Some(HK_PIN));
+    assert_eq!(match_super_hotkey(b'O' as u32, true, false, false), Some(HK_FLOAT_PIN));
+    assert_eq!(match_super_hotkey(VK_BACK, true, false, false), Some(HK_GAPS_TOGGLE));
+    assert_eq!(match_super_hotkey(b'E' as u32, false, false, true), Some(HK_EXPOSE_APP));
+    assert_eq!(match_super_hotkey(b'3' as u32, true, false, true), Some(HK_MOVE_WS_SILENT_BASE + 3));
+    assert!(is_repeatable_hotkey(HK_MASTER_SHRINK));
+    assert!(is_repeatable_hotkey(HK_MASTER_GROW));
+    assert!(is_repeatable_hotkey(HK_HEIGHT_SHRINK));
+    assert!(is_repeatable_hotkey(HK_HEIGHT_GROW));
+    assert!(!is_repeatable_hotkey(HK_TERM));
+}
+
+#[test]
+fn windows_keymap_persistence_multimonitor_snap_and_windowrules_work() {
+    use crate::hotkeys::*;
+    use crate::layout::{detect_edge_snap_zone, find_neighbor_monitor, Direction, Rect, WORKSPACE_COUNT};
+    use crate::wm_config::{hypr_pattern_matches, parse_hyprland_conf_str, WmUserConfig};
+    use std::collections::HashSet;
+
+    // 1. 10 Virtual Desktops
+    assert_eq!(WORKSPACE_COUNT, 10);
+
+    // 2. Live edge & corner Aero Snap detection
+    let wa = Rect::new(0, 24, 1920, 1000);
+    assert_eq!(detect_edge_snap_zone(4, 500, wa), Some(("left", "Left Half")));
+    assert_eq!(detect_edge_snap_zone(1916, 500, wa), Some(("right", "Right Half")));
+    assert_eq!(detect_edge_snap_zone(960, 28, wa), Some(("maximize", "Maximize")));
+    assert_eq!(detect_edge_snap_zone(10, 30, wa), Some(("top-left", "Top Left")));
+    assert_eq!(detect_edge_snap_zone(1910, 1015, wa), Some(("bottom-right", "Bottom Right")));
+    assert_eq!(detect_edge_snap_zone(960, 500, wa), None);
+
+    // 3. Multi-monitor neighbor lookup
+    let mons = [
+        Rect::new(0, 24, 1920, 1000),
+        Rect::new(1920, 24, 2560, 1380),
+        Rect::new(0, -1056, 1920, 1000),
+    ];
+    assert_eq!(find_neighbor_monitor(&mons, 0, Direction::Right), Some(1));
+    assert_eq!(find_neighbor_monitor(&mons, 1, Direction::Left), Some(0));
+    assert_eq!(find_neighbor_monitor(&mons, 0, Direction::Up), Some(2));
+    assert_eq!(find_neighbor_monitor(&mons, 2, Direction::Down), Some(0));
+
+    // 4. Structured Hyprland 0.53 windowrule matching (including regex PiP + pin + center + unbind)
+    assert!(hypr_pattern_matches("^(Picture.?in.?[Pp]icture)$", "Picture-in-Picture"));
+    assert!(hypr_pattern_matches("^(Picture.?in.?[Pp]icture)$", "Picture in picture"));
+    let mut cfg = WmUserConfig::default();
+    let mut visited = HashSet::new();
+    parse_hyprland_conf_str(
+        &mut cfg,
+        r#"
+windowrule {
+    name = pip
+    match:title = ^(Picture.?in.?[Pp]icture)$
+    float = yes
+    pin = yes
+    center = yes
+}
+unbind = SUPER, Q
+"#,
+        &mut visited,
+    );
+    assert!(cfg.should_float("Picture-in-Picture", "Chrome_WidgetWin_1"));
+    assert!(cfg.should_pin("Picture-in-Picture", "Chrome_WidgetWin_1"));
+    assert!(cfg.should_center("Picture-in-Picture", "Chrome_WidgetWin_1"));
+    assert_eq!(cfg.custom_unbinds.len(), 1);
+
+    // 5. ShortcutsPanel.qml JSON schema + keys.json / obuntu-keys.conf persistence roundtrip
+    let tmp = std::env::temp_dir().join(format!("obuntu-keys-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let keys_json = tmp.join("keys.json");
+    let keys_conf = tmp.join("obuntu-keys.conf");
+
+    let mut st = KeysState::default();
+    match apply_add_shortcut(
+        &mut st,
+        "SUPER ALT, Y",
+        "exec",
+        "obuntu-launch terminal",
+        "My Custom Terminal",
+        "Your shortcuts",
+        ConflictMode::Ask,
+    ) {
+        RemapOutcome::Ok { combo } => assert_eq!(combo, "Win + Alt + Y"),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    save_keys_state_to(&st, &keys_json, &keys_conf).expect("save keys");
+    let loaded = load_keys_state_from(&keys_json);
+    assert_eq!(loaded.added.len(), 1);
+    let conf_txt = std::fs::read_to_string(&keys_conf).expect("read obuntu-keys.conf");
+    assert!(conf_txt.contains("bind = SUPER ALT, Y, exec, obuntu-launch terminal"));
+
+    let panel = build_list_json(&loaded, &[], &[]);
+    let rows = panel["rows"].as_array().expect("rows array");
+    assert!(rows.len() > 80);
+    // Verify Windows-friendly Win keycap label and Win+V Clipboard + Win+I Settings
+    assert!(rows.iter().any(|r| r["combo"] == "Win + V" && r["arg"] == "obuntu-clipboard pick"));
+    assert!(rows.iter().any(|r| r["combo"] == "Win + I" && r["arg"] == "obuntu-setup"));
+    assert!(rows.iter().any(|r| r["combo"] == "Win + K" && r["arg"] == "obuntu-hotkeys"));
+    assert!(build_actions_json().as_array().unwrap().len() >= 30);
+    assert!(format_plain_shortcuts(&loaded, &[], &[]).contains("Win + Space"));
+
+    // 6. New IPC commands roundtrip
+    for cmd in [
+        WmCommand::MoveWindowToMonitor { hwnd: None, direction: "r".into() },
+        WmCommand::SetKeyCapture { enabled: true, timeout_secs: 10 },
+    ] {
+        let w = encode_line(&cmd).expect("encode");
+        assert_eq!(decode_line::<WmCommand>(&w).expect("decode"), cmd);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn boot_optimize_greeter_zero_powershell_and_expanded_service_guards() {
+    use crate::boot_greeter::*;
+    use crate::manifests::ServicesManifest;
+
+    // 1. Expanded services.json guards: core security/thermal/network services strictly protected
+    let svcs = ServicesManifest::embedded().expect("services.json");
+    for prot in ["MDCoreSvc", "WinDefend", "wuauserv", "mpssvc", "esifsvc", "WlanSvc", "Audiosrv", "Tailscale"] {
+        assert!(svcs.is_protected(prot), "{prot} must be hard-protected");
+    }
+    // No overlap between protected_never_touch and tunable / OEM / boot_delayed_services
+    for s in svcs.tunable_services(crate::manifests::Profile::Workstation, false, true) {
+        assert!(!svcs.is_protected(&s.name), "tunable service {} overlaps protected!", s.name);
+    }
+    for oem in svcs.safe_oem_services() {
+        assert!(!svcs.is_protected(oem), "OEM service {oem} overlaps protected!");
+    }
+    for del in svcs.safe_boot_delayed_services() {
+        assert!(!svcs.is_protected(del), "delayed service {del} overlaps protected!");
+    }
+    assert!(svcs.safe_oem_services().contains(&"HotKeyServiceUWP"));
+    assert!(svcs.safe_oem_services().contains(&"LanWlanWwanSwitchingServiceUWP"));
+    assert!(svcs.safe_autologgers().contains(&"1DSListener"));
+    assert!(svcs.safe_autologgers().contains(&"8696EAC4-1288-4288-A4EE-49EE431B0AD9"));
+    assert!(svcs.is_protected_autologger("EventLog-Security"));
+    assert!(svcs.is_protected_autologger("DefenderApiLogger"));
+
+    // 2. Boot Diagnostics Event 100 & Event 101 XML parsers
+    let sample_100 = r#"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>
+        <Data Name='BootStartTime'>2026-12-21T22:38:10.500Z</Data>
+        <Data Name='BootTime'>109545</Data>
+        <Data Name='MainPathBootTime'>28911</Data>
+        <Data Name='BootPostBootTime'>80634</Data>
+        <Data Name='BootExplorerInitTime'>12106</Data>
+        <Data Name='WinLogonStartTimeMS'>13506</Data>
+        <Data Name='BootSmssInitTime'>10819</Data>
+        <Data Name='OSLoaderDuration'>1568</Data>
+        <Data Name='BootKernelInitTime'>122</Data>
+        <Data Name='BootDriverInitTime'>929</Data>
+    </EventData></Event></Events>"#;
+    let boots = parse_boot_event100_xml(sample_100);
+    assert_eq!(boots.len(), 1);
+    assert_eq!(boots[0].boot_time_ms, 109545);
+    assert_eq!(boots[0].main_path_ms, 28911);
+    assert_eq!(boots[0].explorer_init_ms, 12106);
+
+    let sample_101 = r#"<Events><Event><System><EventID>101</EventID></System><EventData>
+        <Data Name='Name'>msedgewebview2.exe</Data>
+        <Data Name='TotalTime'>40025</Data>
+        <Data Name='DegradationTime'>35025</Data>
+    </EventData></Event></Events>"#;
+    let slow = parse_slow_boot_events_xml(sample_101);
+    assert_eq!(slow.len(), 1);
+    assert_eq!(slow[0].kind, "startup_app");
+    assert_eq!(slow[0].name, "msedgewebview2.exe");
+    assert_eq!(slow[0].total_ms, 40025);
+
+    // 3. Stale RunOnce bloat classification protects security/update entries
+    assert!(is_safe_stale_runonce_bloat("CxProper", r#""C:\Program Files\Conexant\SSPConfig\CxProper.exe" -install_all"#));
+    assert!(is_safe_stale_runonce_bloat("UIU_IROR_6B29AB072F6", r#"C:\WINDOWS\Temp\UIU_IROR_6B29AB072F6\setup.exe"#));
+    assert!(is_safe_stale_runonce_bloat("msedge_cleanup_{F3017}", r#"...EdgeWebView\setup.exe --delete-old-versions"#));
+    assert!(!is_safe_stale_runonce_bloat("WindowsUpdateCleanup", "wusa.exe /quiet"));
+    assert!(!is_safe_stale_runonce_bloat("DefenderRepair", "MpCmdRun.exe"));
+    assert!(!is_safe_stale_runonce_bloat("ObuntuSetup", "obuntu-win.exe"));
+
+    // 4. Native Task Scheduler XML (zero PowerShell) & PT3M logon delay
+    let wd_xml = build_watchdog_task_xml("Jordan", r"C:\Obuntu\obuntu-win-shell.exe", "--supervisor", true);
+    assert!(wd_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(wd_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(wd_xml.contains("<RestartOnFailure>"));
+    let lp_xml = build_live_patch_task_xml("Jordan", r"C:\Obuntu\obuntu-win.exe", "update --check --apply-staged");
+    assert!(lp_xml.contains("<Delay>PT3M</Delay>"));
+    assert!(lp_xml.contains("<Interval>PT4H</Interval>"));
+
+    // 5. Lock Screen policies NEVER disable Windows Lock Screen authentication
+    assert!(!OBUNTU_LOCKSCREEN_DWORD_POLICIES.iter().any(|p| p.name == "NoLockScreen" && p.value == 1));
+    assert!(OBUNTU_LOCKSCREEN_DWORD_POLICIES.iter().any(|p| p.name == "OEMBackground" && p.value == 1));
+    assert!(OBUNTU_LOCKSCREEN_DWORD_POLICIES.iter().any(|p| p.name == "StartupDelayInMSec" && p.value == 0));
+    assert_eq!(hex_to_rgb_space_string("#0a0b0e"), "10 11 14");
+}

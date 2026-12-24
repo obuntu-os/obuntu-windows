@@ -61,6 +61,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE, PROCESS_VM_READ,
 };
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditCheck {
     pub id: String,
@@ -1324,9 +1326,13 @@ pub fn prune_safe_autologgers(dry_run: bool) -> usize {
         let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\{name}");
         if dry_run {
             touched += 1;
-        } else if reg_query_dword(&key, "Start").is_some() {
-            if reg_set_dword(&key, "Start", 0).is_ok() {
+        } else {
+            if reg_query_dword(&key, "Start").is_some() && reg_set_dword(&key, "Start", 0).is_ok() {
                 touched += 1;
+            }
+            // Immediately stop running telemetry ETW session natively (zero PowerShell, live kernel RAM reclaim!)
+            if crate::win_native::stop_etw_session_native(name) {
+                touched = touched.max(1);
             }
         }
     }
@@ -1336,7 +1342,7 @@ pub fn prune_safe_autologgers(dry_run: bool) -> usize {
         );
     } else {
         println!(
-            "[slim] Pruned {touched} telemetry ETW AutoLoggers (Start=0, takes full effect on reboot; Defender & Security EventLog untouched)."
+            "[slim] Pruned {touched} telemetry ETW AutoLoggers & stopped live sessions (Defender & Security EventLog untouched)."
         );
     }
     touched
@@ -1347,17 +1353,12 @@ pub fn prune_safe_autologgers(dry_run: bool) -> usize {
 pub fn tune_defender_idle_cpu(dry_run: bool) -> bool {
     if dry_run {
         println!(
-            "[dry-run] [slim] Would tune Windows Defender idle scan scheduling (ScanAvgCPULoadFactor=25, EnableLowCpuPriority=$true, ScanOnlyIfIdleEnabled=$true — ZERO protection reduction)"
+            "[dry-run] [slim] Would tune Windows Defender idle scan scheduling (AvgCPULoadFactor=20, EnableLowCpuPriority=1, ScanOnlyIfIdle=1 — ZERO protection reduction)"
         );
         return true;
     }
-    let ps = "Set-MpPreference -ScanAvgCPULoadFactor 25 -EnableLowCpuPriority $true -ScanOnlyIfIdleEnabled $true -DisableCpuThrottleOnIdleScans $false -ErrorAction SilentlyContinue | Out-Null";
-    let ok = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    println!("[slim] Windows Defender idle CPU scheduling tuned (ok={ok}, Real-Time & PUA protection 100% ON).");
+    let ok = crate::win_native::tune_defender_idle_cpu_native();
+    println!("[slim] Windows Defender idle CPU scheduling tuned natively via Registry Policy (ok={ok}, Real-Time & PUA protection 100% ON).");
     ok
 }
 
@@ -1723,29 +1724,23 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 let _ = set_service_start_mode(&s.name, sc_mode, s.stop_now);
             }
 
-            // Disable per-user template services (Start=4) + stop/disable live `<name>_<luid>` instances
-            let mut per_user_lit = Vec::new();
+            // Disable per-user template services (Start=4) + stop/disable live `<name>_<luid>` instances natively via SCM (zero PowerShell!)
+            let mut safe_bases: Vec<&str> = Vec::new();
             for &name in &per_user {
                 if svcs.is_protected(name) {
                     continue;
                 }
                 let _ = set_service_start_mode(name, "disabled", true);
-                per_user_lit.push(format!("'{name}'"));
+                safe_bases.push(name);
             }
-            if !per_user_lit.is_empty() {
-                let ps = format!(
-                    "$bases = @({}); \
-                     foreach ($b in $bases) {{ \
-                       Get-Service -Name ($b + '_*') -ErrorAction SilentlyContinue | ForEach-Object {{ \
-                         Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue; \
-                         Set-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $_.Name) -Name Start -Value 4 -ErrorAction SilentlyContinue; \
-                       }}; \
-                     }}; \
-                     Get-ScheduledTask -TaskPath '\\SoftLanding\\*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null",
-                    per_user_lit.join(",")
-                );
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            if !safe_bases.is_empty() {
+                let _ = crate::win_native::stop_and_disable_per_user_instances_native(&safe_bases);
+            }
+            // Disable curated bloat scheduled tasks natively via schtasks.exe
+            for task in &svcs.scheduled_tasks_disable {
+                let _ = Command::new("schtasks.exe")
+                    .args(["/Change", "/TN", task, "/Disable"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .output();
             }
 
@@ -1902,49 +1897,32 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "[dry-run] [slim] Would remove up to {cap_count} unused Windows Optional Capabilities (StepsRecorder, QuickAssist, IE11, WordPad, FaxScan, WMP, OneSync)"
             );
         } else {
-            let lit = svcs
-                .safe_capabilities_remove
-                .iter()
-                .map(|c| format!("'{}'", c.replace('\'', "")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let ps = format!(
-                "$caps = @({lit}); foreach ($c in $caps) {{ \
-                   $st = Get-WindowsCapability -Online -Name $c -ErrorAction SilentlyContinue; \
-                   if ($st -and $st.State -eq 'Installed') {{ Remove-WindowsCapability -Online -Name $c -ErrorAction SilentlyContinue | Out-Null }} \
-                 }}"
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output();
-            println!("[slim] Swept {cap_count} unused Windows Optional Capabilities.");
+            // Native dism.exe capability sweep (zero PowerShell!)
+            for cap in &svcs.safe_capabilities_remove {
+                let _ = Command::new("dism.exe")
+                    .args(["/Online", "/Remove-Capability", &format!("/CapabilityName:{cap}"), "/Quiet", "/NoRestart"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            println!("[slim] Swept {cap_count} unused Windows Optional Capabilities via dism.exe.");
         }
     }
 
-    // 6b. Remove payload of unused non-security Windows Optional Features (-Remove strips WinSxS payload)
+    // 6b. Remove payload of unused non-security Windows Optional Features (/Remove strips WinSxS payload)
     let opt_feat_count = svcs.safe_optional_features_remove.len();
     if opts.remove_optional_features && opt_feat_count > 0 {
         if dry_run {
             println!(
-                "[dry-run] [slim] Would disable & remove payload (-Remove) for {opt_feat_count} unused optional features (XPS, WorkFolders, WMP, SMB1, IE11, Recall, SearchEngine)"
+                "[dry-run] [slim] Would disable & remove payload (/Remove) for {opt_feat_count} unused optional features (XPS, WorkFolders, WMP, SMB1, IE11, Recall, SearchEngine)"
             );
         } else {
-            let lit = svcs
-                .safe_optional_features_remove
-                .iter()
-                .map(|f| format!("'{}'", f.replace('\'', "")))
-                .collect::<Vec<_>>()
-                .join(",");
-            let ps = format!(
-                "$feats = @({lit}); foreach ($f in $feats) {{ \
-                   $st = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue; \
-                   if ($st -and $st.State -eq 'Enabled') {{ Disable-WindowsOptionalFeature -Online -FeatureName $f -Remove -NoRestart -ErrorAction SilentlyContinue | Out-Null }} \
-                 }}"
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output();
-            println!("[slim] Removed payloads for {opt_feat_count} unused Windows Optional Features.");
+            for feat in &svcs.safe_optional_features_remove {
+                let _ = Command::new("dism.exe")
+                    .args(["/Online", "/Disable-Feature", &format!("/FeatureName:{feat}"), "/Remove", "/Quiet", "/NoRestart"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            println!("[slim] Removed payloads for {opt_feat_count} unused Windows Optional Features via dism.exe.");
         }
     }
 
@@ -2002,16 +1980,28 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
     let (caches_files_removed, caches_mb_reclaimed) = if opts.clean_caches {
         let (f, mb) = clean_disk_caches_with_age(3600, dry_run);
         if !dry_run {
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    "Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue | Out-Null; \
-                     Get-ChildItem 'C:\\Windows\\Logs\\CBS\\*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-24) } | Remove-Item -Force -ErrorAction SilentlyContinue",
-                ])
-                .output();
+            // Pure Rust CBS log (>24h) & Delivery Optimization cache cleanup (zero PowerShell!)
+            if let Ok(rd) = std::fs::read_dir(r"C:\Windows\Logs\CBS") {
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(Duration::from_secs(86_400))
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("log")).unwrap_or(false) {
+                        if let Ok(m) = p.metadata() {
+                            if m.modified().map(|t| t < cutoff).unwrap_or(false) {
+                                let _ = std::fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir(r"C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache") {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                }
+            }
         }
         println!(
             "[slim] Disk cache sweep: {} {f} files (~{mb} MB reclaimed) + Delivery Optimization / stale CBS logs.",
@@ -2099,24 +2089,21 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             println!("[dry-run] [slim] Would cap C:\\pagefile.sys to {init_mb}..{clamped_max} MB (reclaims excess SSD space on reboot)");
             pagefile_capped_mb = Some(clamped_max);
         } else {
-            let ps = format!(
-                "$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop; \
-                 if ($cs.AutomaticManagedPagefile) {{ Set-CimInstance -InputObject $cs -Property @{{AutomaticManagedPagefile=$false}} -ErrorAction Stop }}; \
-                 $pf = Get-CimInstance Win32_PageFileSetting -Filter \"Name='C:\\\\pagefile.sys'\" -ErrorAction SilentlyContinue; \
-                 if ($pf) {{ Set-CimInstance -InputObject $pf -Property @{{InitialSize={init_mb}; MaximumSize={clamped_max}}} -ErrorAction Stop }} \
-                 else {{ New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name='C:\\pagefile.sys'; InitialSize={init_mb}; MaximumSize={clamped_max}}} -ErrorAction Stop | Out-Null }}"
-            );
-            let ok = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let ok = crate::win_native::reg_set_multi_sz(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+                "PagingFiles",
+                &[format!(r"C:\pagefile.sys {init_mb} {clamped_max}")],
+            )
+            .is_ok();
             if ok {
                 pagefile_capped_mb = Some(clamped_max);
-                println!("[slim] Capped C:\\pagefile.sys to {init_mb}..{clamped_max} MB (takes full effect on reboot).");
+                println!("[slim] Capped C:\\pagefile.sys to {init_mb}..{clamped_max} MB natively via Registry (takes full effect on reboot).");
             }
         }
     }
+
+    // 10b. Apply safe boot-path optimization (DelayedAutostart, stale RunOnce, zero logon delay)
+    let _ = crate::win_boot::run_boot_optimize(dry_run);
 
     // 11. Kill waste processes + purge OS standby/modified page lists (never inflates Memory Compression!)
     //     + EmptyWorkingSet when Memory Compression is off.
@@ -2206,20 +2193,12 @@ pub fn run_purge_replaced(include_capabilities: bool, dry_run: bool) -> Result<(
                 println!("[dry-run] Remove-WindowsCapability -Online -Name {c}");
             }
         } else {
-            let lit = caps
-                .iter()
-                .map(|c| format!("'{c}'"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let ps = format!(
-                "$caps = @({lit}); foreach ($c in $caps) {{ \
-                   $st = Get-WindowsCapability -Online -Name $c -ErrorAction SilentlyContinue; \
-                   if ($st -and $st.State -eq 'Installed') {{ Remove-WindowsCapability -Online -Name $c -ErrorAction SilentlyContinue | Out-Null }} \
-                 }}"
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output();
+            for c in &caps {
+                let _ = Command::new("dism.exe")
+                    .args(["/Online", "/Remove-Capability", &format!("/CapabilityName:{c}"), "/Quiet", "/NoRestart"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
         }
     }
 
@@ -2469,10 +2448,23 @@ pub fn purge_microsoft_edge(force: bool, dry_run: bool) -> Result<(), String> {
     for svc in ["edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService"] {
         let _ = set_service_start_mode(svc, "disabled", true);
     }
-    let ps_tasks = "Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdate*' -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null";
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_tasks])
-        .output();
+    if let Ok(o) = Command::new("schtasks.exe")
+        .args(["/Query", "/FO", "LIST"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(tn) = line.trim().strip_prefix("TaskName:") {
+                let tn = tn.trim();
+                if tn.to_ascii_lowercase().contains("microsoftedgeupdate") {
+                    let _ = Command::new("schtasks.exe")
+                        .args(["/Change", "/TN", tn, "/Disable"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+            }
+        }
+    }
 
     // 4b. Remove leftover Edge browser binaries (~2.3 GB) if setup.exe refused (NEVER touches EdgeWebView runtime!)
     for leftover in [
@@ -2515,30 +2507,24 @@ pub fn purge_microsoft_edge(force: bool, dry_run: bool) -> Result<(), String> {
 /// unlimited execution time) and launches it immediately in Session 1 (`WinSta0\Default`)
 /// completely outside any caller Job Object! Falls back to `schtasks` one-shot or Win32 breakaway.
 pub fn spawn_persistent_supervisor(shell_exe: &Path) {
-    let exe_esc = shell_exe.display().to_string().replace('\'', "''");
-    // Use -RunLevel Highest when running elevated so obuntu-win-wm.exe can tile & style
-    // elevated windows (Task Manager, Admin terminals, elevated IDEs) without Windows UIPI blocking!
-    let ps = format!(
-        "$ErrorActionPreference='SilentlyContinue'; \
-         $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
-         $lvl = if ($isAdm) {{ 'Highest' }} else {{ 'Limited' }}; \
-         $a = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--supervisor'; \
-         $t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
-         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
-              -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) \
-              -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) \
-              -MultipleInstances IgnoreNew; \
-         $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel $lvl; \
-         Register-ScheduledTask -TaskName 'ObuntuWinShellWatchdog' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; \
-         Start-ScheduledTask -TaskName 'ObuntuWinShellWatchdog'"
+    // Pure native Task Scheduler 1.2 XML registration via schtasks.exe (0 PowerShell spawns!)
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".into());
+    let elevated = crate::win_native::is_current_process_elevated();
+    let xml = obuntu_win_core::boot_greeter::build_watchdog_task_xml(
+        &user,
+        &shell_exe.display().to_string(),
+        "--supervisor",
+        elevated,
     );
-    let ok = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let ok = crate::win_native::register_scheduled_task_xml("ObuntuWinShellWatchdog", &xml)
+        && Command::new("schtasks.exe")
+            .args(["/Run", "/TN", "ObuntuWinShellWatchdog"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
     if ok {
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(450));
         return;
     }
 
@@ -3001,30 +2987,48 @@ pub fn install_obuntu_wallpapers_and_fonts(
         let _ = reg_set_sz(csp, "DesktopImageUrl", &lock_str);
     }
 
-    // 4. Strip stock Windows Bloom/Theme/4K/Screen wallpapers and place Obuntu Obsidian in img0.jpg
+    // 4. Strip stock Windows Bloom/Theme/4K/Screen wallpapers and place Obuntu Obsidian in img0.jpg (zero PowerShell!)
     if strip_windows_wallpapers {
         let ob_jpg = wp_dst.join("obuntu-obsidian.jpg");
-        let ob_esc = ob_jpg.display().to_string().replace('\'', "''");
-        let ps = format!(
-            "$dirs = @('C:\\Windows\\Web\\Wallpaper\\Windows','C:\\Windows\\Web\\Wallpaper\\Theme1','C:\\Windows\\Web\\Wallpaper\\Theme2','C:\\Windows\\Web\\4K','C:\\Windows\\Web\\Screen'); \
-             foreach ($d in $dirs) {{ \
-               if (Test-Path $d) {{ \
-                 takeown /F $d /R /D Y 2>$null | Out-Null; \
-                 icacls $d /grant Administrators:F /T /C /Q 2>$null | Out-Null; \
-                 Get-ChildItem $d -File -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; \
-               }} \
-             }}; \
-             if (Test-Path '{ob_esc}') {{ \
-               New-Item -ItemType Directory -Force -Path 'C:\\Windows\\Web\\Wallpaper\\Windows' | Out-Null; \
-               Copy-Item '{ob_esc}' 'C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg' -Force -ErrorAction SilentlyContinue; \
-             }}"
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-            .output();
+        for dir_s in [
+            r"C:\Windows\Web\Wallpaper\Windows",
+            r"C:\Windows\Web\Wallpaper\Theme1",
+            r"C:\Windows\Web\Wallpaper\Theme2",
+            r"C:\Windows\Web\4K",
+            r"C:\Windows\Web\Screen",
+        ] {
+            let d = Path::new(dir_s);
+            if d.exists() {
+                let _ = Command::new("takeown.exe")
+                    .args(["/F", dir_s, "/R", "/D", "Y"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let _ = Command::new("icacls.exe")
+                    .args([dir_s, "/grant", "Administrators:F", "/T", "/C", "/Q"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let mut stack = vec![d.to_path_buf()];
+                while let Some(cur) = stack.pop() {
+                    if let Ok(rd) = std::fs::read_dir(&cur) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            if p.is_dir() {
+                                stack.push(p);
+                            } else {
+                                let _ = std::fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ob_jpg.is_file() {
+            let _ = std::fs::create_dir_all(r"C:\Windows\Web\Wallpaper\Windows");
+            let _ = std::fs::copy(&ob_jpg, r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        }
     }
 
-    // 5. Install Obuntu's official fonts: Symbols Nerd Font Mono + Inter + JetBrains Mono
+    // 5. Install Obuntu's official fonts: Symbols Nerd Font Mono + Inter + JetBrains Mono (zero PowerShell!)
     if install_fonts {
         let user_fonts = std::env::var("LOCALAPPDATA")
             .map(|la| PathBuf::from(la).join(r"Microsoft\Windows\Fonts"))
@@ -3050,27 +3054,30 @@ pub fn install_obuntu_wallpapers_and_fonts(
             }
         }
 
-        // Download official Inter & JetBrains Mono TTFs if not already installed (bounded timeout)
-        let fonts_esc = user_fonts.display().to_string().replace('\'', "''");
-        let ps_fonts = format!(
-            "$dir = '{fonts_esc}'; \
-             $reg = 'HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'; \
-             $items = @( \
-               @{{ File='Inter-Regular.ttf'; Name='Inter (TrueType)'; Url='https://cdn.jsdelivr.net/gh/rsms/inter@v4.0/docs/font-files/InterVariable.ttf' }}, \
-               @{{ File='JetBrainsMono-Regular.ttf'; Name='JetBrains Mono (TrueType)'; Url='https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Regular.ttf' }}, \
-               @{{ File='JetBrainsMono-Bold.ttf'; Name='JetBrains Mono Bold (TrueType)'; Url='https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Bold.ttf' }} \
-             ); \
-             foreach ($it in $items) {{ \
-               $dst = Join-Path $dir $it.File; \
-               if (-not (Test-Path $dst)) {{ \
-                 try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri $it.Url -OutFile $dst }} catch {{}} \
-               }}; \
-               if (Test-Path $dst) {{ Set-ItemProperty -Path $reg -Name $it.Name -Value $dst -ErrorAction SilentlyContinue }} \
-             }}"
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_fonts])
-            .output();
+        // Download official Inter & JetBrains Mono TTFs using built-in Windows curl.exe (zero PowerShell!)
+        let font_items = [
+            ("Inter-Regular.ttf", "Inter (TrueType)", "https://cdn.jsdelivr.net/gh/rsms/inter@v4.0/docs/font-files/InterVariable.ttf"),
+            ("JetBrainsMono-Regular.ttf", "JetBrains Mono (TrueType)", "https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Regular.ttf"),
+            ("JetBrainsMono-Bold.ttf", "JetBrains Mono Bold (TrueType)", "https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Bold.ttf"),
+        ];
+        for (file, reg_name, url) in font_items {
+            let dst = user_fonts.join(file);
+            if !dst.is_file() {
+                let _ = Command::new("curl.exe")
+                    .args(["-fsSL", "--max-time", "15", "-o"])
+                    .arg(&dst)
+                    .arg(url)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            if dst.is_file() {
+                let _ = reg_set_sz(
+                    r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+                    reg_name,
+                    &dst.display().to_string(),
+                );
+            }
+        }
     }
 
     // 6. Sync ALL official Obuntu Flea plugins (obuntu.tailscale, obuntu.android, obuntu.appimage)

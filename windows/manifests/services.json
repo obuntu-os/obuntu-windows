@@ -49,7 +49,30 @@
     "CoreMessagingRegistrar",
     "BrokerInfrastructure",
     "SystemEventsBroker",
-    "StateRepository"
+    "StateRepository",
+    "MDCoreSvc",
+    "esifsvc",
+    "SynTPEnhService",
+    "RmSvc",
+    "NcbService",
+    "netprofm",
+    "Wcmsvc",
+    "RpcEptMapper",
+    "EventSystem",
+    "SENS",
+    "gpsvc",
+    "Winmgmt",
+    "camsvc",
+    "TokenBroker",
+    "TimeBrokerSvc",
+    "StorSvc",
+    "DeviceAssociationService",
+    "DispBrokerDesktopSvc",
+    "sppsvc",
+    "AppXSvc",
+    "bthserv",
+    "ibtsiva",
+    "Tailscale"
   ],
   "ram_waste_processes_kill_in_shell_replace": [
     "explorer",
@@ -68,7 +91,17 @@
     "GameBarFTServer",
     "Cortana",
     "CrossDeviceService",
+    "CrossDeviceResume",
     "Copilot",
+    "SystemSettings",
+    "ShellHost",
+    "MicTray64",
+    "HotKeyServiceUWP",
+    "LanWlanWwanSwitchingServiceUWP",
+    "IntelCpHDCPSvc",
+    "IntelCpHeciSvc",
+    "fpCSEvtSvc",
+    "RstMwService",
     "HPAudioAnalytics",
     "XtuService",
     "OneApp.IGCC.WinService",
@@ -96,6 +129,7 @@
     "EventLog-System",
     "EventLog-Application",
     "DefenderApiLogger",
+    "DefenderApiLoggerLowPriv",
     "DefenderAuditLogger",
     "NtfsLog",
     "Circular Kernel Context Logger",
@@ -108,6 +142,9 @@
     "AutoLogger-Diagtrack-Listener",
     "DiagLog",
     "Diagtrack-Listener",
+    "8696EAC4-1288-4288-A4EE-49EE431B0AD9",
+    "1DSListener",
+    "SleepStudyTraceSession",
     "ReadyBoot",
     "CloudExperienceHostOobe",
     "DataMarket",
@@ -115,7 +152,16 @@
     "AITEventLog",
     "Cellcore",
     "ScreenOnPowerStudyTraceSession",
-    "WdiContextLog"
+    "WdiContextLog",
+    "NVIDIA-NVTOPPS-NOCAT",
+    "NVIDIA-NVTOPPS-FILTER",
+    "IntelPTTEKRecertification",
+    "iclsClient",
+    "iclsProxy",
+    "IntelRST",
+    "Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace",
+    "CldFltLog",
+    "WiFiDriverIHVSession"
   ],
   "oem_bloat_services_disable": [
     "HPAudioAnalytics",
@@ -126,6 +172,9 @@
     "HPSysInfoCap",
     "HpTouchpointAnalyticsService",
     "HPPrintScanDoctorService",
+    "HotKeyServiceUWP",
+    "LanWlanWwanSwitchingServiceUWP",
+    "fpCsEvtSvc",
     "Xtu3Service",
     "XTU3SERVICE",
     "XtuService",
@@ -154,6 +203,14 @@
     "ASUSLinkRemote",
     "AGSService",
     "AGMService"
+  ],
+  "boot_delayed_services": [
+    "iphlpsvc",
+    "valWBFPolicyService",
+    "W32Time",
+    "FontCache",
+    "CodexSandboxService.OpenAI.Codex",
+    "CoworkVMService"
   ],
   "safe_capabilities_remove": [
     "App.StepsRecorder~~~~0.0.1.0",
@@ -263,10 +320,10 @@
     {
       "name": "lfsvc",
       "display": "Geolocation Service",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "privacy",
-      "reason": "Avoids continuous background location polling"
+      "reason": "Prevents trigger-started background location polling svchost RAM"
     },
     {
       "name": "Fax",
@@ -327,10 +384,10 @@
     {
       "name": "PcaSvc",
       "display": "Program Compatibility Assistant",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Reduces background compatibility telemetry and memory tracking"
+      "reason": "Stops trigger-started background compatibility telemetry and memory tracking"
     },
     {
       "name": "CDPSvc",
@@ -576,10 +633,10 @@
     {
       "name": "DisplayEnhancementService",
       "display": "Display Enhancement Service",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Adaptive brightness background polling"
+      "reason": "Stops trigger-started adaptive brightness background polling"
     },
     {
       "name": "InventorySvc",
@@ -656,26 +713,26 @@
     {
       "name": "SSDPSRV",
       "display": "SSDP Discovery",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
-      "category": "performance",
-      "reason": "Start on demand instead of continuous UPnP network discovery"
+      "category": "security",
+      "reason": "Eliminates trigger-started UPnP svchost process and LAN multicast attack surface"
     },
     {
       "name": "FDResPub",
       "display": "Function Discovery Resource Publication",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Start on demand instead of broadcasting workstation on LAN"
+      "reason": "Eliminates trigger-started LAN broadcast svchost process (~13 MB)"
     },
     {
       "name": "fdPHost",
       "display": "Function Discovery Provider Host",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Start on demand for LAN discovery"
+      "reason": "Stops trigger-started LAN discovery provider host"
     },
     {
       "name": "NcdAutoSetup",
@@ -784,10 +841,10 @@
     {
       "name": "lmhosts",
       "display": "TCP/IP NetBIOS Helper",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "security",
-      "reason": "Legacy NetBIOS name resolution; reduces idle RAM and LAN spoofing surface"
+      "reason": "Legacy NetBIOS name resolution; eliminates trigger-started daemon and LAN spoofing surface"
     },
     {
       "name": "Netlogon",
@@ -896,13 +953,110 @@
     {
       "name": "WwanSvc",
       "display": "WWAN AutoConfig",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Eliminates trigger-started cellular LTE/5G svchost (~17 MB) on Wi-Fi/Ethernet workstations"
+    },
+    {
+      "name": "LanmanServer",
+      "display": "Server (Inbound SMB Sharing)",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Closes inbound TCP/445 SMB file-sharing listener on laptops (outbound LanmanWorkstation stays active; CE+ hardening win)"
+    },
+    {
+      "name": "IKEEXT",
+      "display": "IKE and AuthIP IPsec Keying Modules",
       "target_startup": "Manual",
       "stop_now": true,
       "category": "performance",
-      "reason": "Cellular LTE/5G modem manager; starts on demand if a WWAN modem is present"
+      "reason": "Starts on demand when IPsec/IKEv2 VPN connects; saves idle netsvcs RAM (Tailscale uses userspace WireGuard)"
+    },
+    {
+      "name": "HvHost",
+      "display": "HV Host Service (Hyper-V Guest Integration)",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Hyper-V guest VM integration service unused on bare-metal laptops (WSL2 uses vmcompute)"
+    },
+    {
+      "name": "cplspcon",
+      "display": "Intel Content Protection HDCP Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Intel DRM/HDCP background daemon; starts on demand if DRM playback requests it"
+    },
+    {
+      "name": "cphs",
+      "display": "Intel Content Protection HECI Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Intel HECI DRM background daemon; starts on demand"
+    },
+    {
+      "name": "RstMwService",
+      "display": "Intel Storage Middleware Service",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "bloat",
+      "reason": "Intel RST user-space GUI middleware (kernel AHCI/NVMe driver stays 100% intact)"
+    },
+    {
+      "name": "Browser",
+      "display": "Computer Browser",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Deprecated SMBv1/NetBIOS network browser daemon"
+    },
+    {
+      "name": "RemoteAccess",
+      "display": "Routing and Remote Access",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Unused RAS server daemon (CE+ attack surface reduction)"
+    },
+    {
+      "name": "TermService",
+      "display": "Remote Desktop Services",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Unused RDP listener on Windows Home workstations"
+    },
+    {
+      "name": "UmRdpService",
+      "display": "Remote Desktop Services UserMode Port Redirector",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Companion RDP redirector unused on standalone workstations"
+    },
+    {
+      "name": "SessionEnv",
+      "display": "Remote Desktop Configuration",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "security",
+      "reason": "Companion RDP configuration host unused on standalone workstations"
     }
   ],
   "scheduled_tasks_disable": [
+    "\\Microsoft\\Windows\\WindowsAI\\Settings\\InitialConfiguration",
+    "\\Microsoft\\Windows\\Conexant\\MicTray",
+    "\\Microsoft\\Windows\\Management\\Provisioning\\Logon",
+    "\\Microsoft\\Windows\\DirectX\\DirectXDatabaseUpdater",
+    "\\Microsoft\\Windows\\DirectX\\DXGIAdapterCache",
+    "\\Microsoft\\Windows\\SpacePort\\SpaceAgentTask",
+    "\\Microsoft\\Windows\\SpacePort\\SpaceManagerTask",
+    "\\Microsoft\\Windows\\International\\Synchronize Language Settings",
+    "\\Microsoft\\Windows\\Wininet\\CacheTask",
     "\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser",
     "\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
     "\\Microsoft\\Windows\\Application Experience\\StartupAppTask",

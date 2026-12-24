@@ -7,7 +7,7 @@
 //! `obuntu-window`, `obuntu-dock`, `obuntu-theme-set`, `obuntu-mem`, `pkill`) directly to
 //! native Rust Win32 APIs (<2 ms, zero WSL2, zero PowerShell bloat).
 
-use crate::{win_ops, win_phase4, win_sys};
+use crate::{win_native, win_ops, win_phase4, win_sys};
 use obuntu_win_core::ipc::{decode_line, encode_line, WmCommand, WmResponse};
 use obuntu_win_core::obuntu_config::{obuntu_config_dir, AppearanceConfig, BarConfig, DockSettings};
 use obuntu_win_core::qml_bridge::{
@@ -109,7 +109,7 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "obuntu-bar" => Some(handle_obuntu_bar(args)),
         "obuntu-titlebars" => Some(handle_obuntu_titlebars(args)),
         "obuntu-font" => Some(handle_obuntu_font(args)),
-        "obuntu-expose" => Some(handle_obuntu_expose()),
+        "obuntu-expose" => Some(handle_obuntu_expose(args)),
         "obuntu-app" => Some(handle_obuntu_app(args)),
         "cliphist" => Some(handle_cliphist(args)),
         "pactl" => Some(handle_pactl(args)),
@@ -142,8 +142,9 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "obuntu-webapp" => Some(handle_obuntu_webapp(args)),
         "obuntu-win-tool" => Some(handle_obuntu_win_tool(args)),
         "obuntu-winapp" => Some(handle_obuntu_winapp(args)),
+        "obuntu-mic-level" => Some(handle_obuntu_mic_level(args)),
         "obuntu-voice" | "obuntu-voice-models" | "obuntu-voice-profiles" | "obuntu-dictate"
-        | "obuntu-phone" | "obuntu-share-picker" | "obuntu-mic-level" | "obuntu-lockwatch"
+        | "obuntu-phone" | "obuntu-share-picker" | "obuntu-lockwatch"
         | "obuntu-zoom" | "obuntu-desktop" | "obuntu-enterprise"
         | "obuntu-form" | "obuntu-project" | "obuntu-remote" | "obuntu-trivy" => {
             Some(handle_obuntu_optional_json(cmd, args))
@@ -382,14 +383,7 @@ fn handle_brightnessctl(args: &[String]) -> Result<(), String> {
         let _ = win_phase4::display_cli(&["display".into(), "brightness".into(), pct.to_string()], false);
         return Ok(());
     }
-    let ps = "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue).CurrentBrightness";
-    let cur = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u8>().ok())
-        .unwrap_or(100);
+    let cur = win_native::get_monitor_brightness_native().unwrap_or(100);
     println!("{}", format_brightnessctl_machine(cur));
     Ok(())
 }
@@ -818,12 +812,53 @@ fn handle_obuntu_window(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "restore-all" => {
+            let _ = win_ops::send_wm_ipc(&WmCommand::RestoreAllMinimized);
+            Ok(())
+        }
+        "list" => {
+            let mut out = Vec::new();
+            if let Some(WmResponse::Ok { state: Some(st) }) =
+                win_ops::send_wm_ipc(&WmCommand::GetState)
+            {
+                for w in st.windows.iter().filter(|w| w.minimized) {
+                    out.push(serde_json::json!({
+                        "address": format!("0x{:x}", w.hwnd),
+                        "title": w.title,
+                        "class": w.process_name.strip_suffix(".exe").unwrap_or(&w.process_name)
+                    }));
+                }
+            }
+            println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
+            Ok(())
+        }
         "desktop" => {
             let _ = win_ops::send_wm_ipc(&WmCommand::ToggleShowDesktop);
             Ok(())
         }
         "float-pin" => {
-            let _ = win_ops::send_wm_ipc(&WmCommand::ToggleFloating);
+            let hwnd = args.get(1).and_then(|s| parse_hwnd_arg(s));
+            let _ = win_ops::send_wm_ipc(&WmCommand::FloatPin { hwnd });
+            Ok(())
+        }
+        "maximize" => {
+            let _ = win_ops::send_wm_ipc(&WmCommand::SnapWindow {
+                hwnd: None,
+                zone: "maximize".into(),
+            });
+            Ok(())
+        }
+        "snap" => {
+            let zone = args.get(1).map(String::as_str).unwrap_or("center").to_string();
+            let _ = win_ops::send_wm_ipc(&WmCommand::SnapWindow { hwnd: None, zone });
+            Ok(())
+        }
+        "close" => {
+            if let Some(hwnd) = args.get(1).and_then(|s| parse_hwnd_arg(s)) {
+                let _ = win_ops::send_wm_ipc(&WmCommand::CloseWindow { hwnd });
+            } else {
+                let _ = win_ops::send_wm_ipc(&WmCommand::CloseActive);
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -1233,6 +1268,7 @@ fn handle_obuntu_titlebars(args: &[String]) -> Result<(), String> {
                 &p,
                 serde_json::to_string_pretty(&serde_json::Value::Object(obj.clone())).unwrap_or_default(),
             );
+            let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
         }
     }
     println!(
@@ -1280,8 +1316,15 @@ fn handle_obuntu_font(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_obuntu_expose() -> Result<(), String> {
-    if try_qs_ipc("expose", "toggle", &[]) {
+fn handle_obuntu_expose(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("toggle");
+    let fn_name = match sub {
+        "app" => "app",
+        "all" => "all",
+        "close" => "close",
+        _ => "toggle",
+    };
+    if try_qs_ipc("expose", fn_name, &[]) {
         return Ok(());
     }
     let shell = obuntu_shell_exe();
@@ -1618,6 +1661,9 @@ fn handle_obuntu_toggle(args: &[String]) -> Result<(), String> {
                 let _ = win_ops::send_wm_ipc(&WmCommand::CycleLayout);
             }
         }
+        "gaps" => {
+            let _ = win_ops::send_wm_ipc(&WmCommand::ToggleGaps);
+        }
         "dock" => {
             let p = obuntu_config_dir().join("dock-hidden");
             let hidden = std::fs::read_to_string(&p)
@@ -1755,41 +1801,183 @@ fn handle_obuntu_clipboard(args: &[String]) -> Result<(), String> {
 }
 
 fn handle_obuntu_hotkeys(args: &[String]) -> Result<(), String> {
+    use obuntu_win_core::hotkeys::{
+        apply_add_shortcut, apply_disable_shortcut, apply_enable_shortcut, apply_reset_shortcut,
+        apply_set_shortcut, build_actions_json, build_list_json, format_plain_shortcuts,
+        load_keys_state, resolve_live_bindings, save_keys_state, ConflictMode, RemapOutcome,
+    };
+    use obuntu_win_core::theme::default_state_root;
+    use obuntu_win_core::wm_config::WmUserConfig;
+
     let sub = args.first().map(String::as_str).unwrap_or("");
+    let flag_val = |name: &str| -> Option<String> {
+        args.windows(2)
+            .find(|w| w[0] == name)
+            .map(|w| w[1].clone())
+    };
+    let conflict_mode = || -> ConflictMode {
+        if args.iter().any(|a| a == "--replace") {
+            ConflictMode::Replace
+        } else if args.iter().any(|a| a == "--swap") {
+            ConflictMode::Swap
+        } else if args.iter().any(|a| a == "--keep") {
+            ConflictMode::Keep
+        } else {
+            ConflictMode::Ask
+        }
+    };
+
     match sub {
         "list" => {
-            let rows = serde_json::json!([
-                { "category": "Core", "keys": "Super+Space", "desc": "Open unified command menu", "cmd": "obuntu-menu" },
-                { "category": "Core", "keys": "Super+Return", "desc": "Open terminal", "cmd": "obuntu-launch terminal" },
-                { "category": "Core", "keys": "Super+Escape", "desc": "Power & session menu", "cmd": "obuntu-menu system" },
-                { "category": "Windows", "keys": "Super+W / Super+Q", "desc": "Close active window", "cmd": "killactive" },
-                { "category": "Windows", "keys": "Super+T / Super+V", "desc": "Toggle floating mode", "cmd": "togglefloating" },
-                { "category": "Windows", "keys": "Super+F", "desc": "Toggle fullscreen", "cmd": "fullscreen" },
-                { "category": "Windows", "keys": "Super+M / Super+Shift+M", "desc": "Minimise / Restore window", "cmd": "obuntu-window minimise" },
-                { "category": "Windows", "keys": "Super+D", "desc": "Show desktop", "cmd": "obuntu-window desktop" },
-                { "category": "Workspaces", "keys": "Super+1..9", "desc": "Switch workspace 1-9", "cmd": "workspace" },
-                { "category": "Workspaces", "keys": "Super+Shift+1..9", "desc": "Move window to workspace 1-9", "cmd": "movetoworkspace" },
-                { "category": "Navigation", "keys": "Super+H/J/K & Arrows", "desc": "Focus window direction", "cmd": "movefocus" },
-                { "category": "Navigation", "keys": "Super+Shift+H/J/K/L", "desc": "Swap window direction", "cmd": "swapwindow" },
-                { "category": "Apps", "keys": "Super+Shift+F", "desc": "Launch Flea file manager", "cmd": "obuntu-launch files" },
-                { "category": "Apps", "keys": "Super+Shift+B", "desc": "Launch preferred browser", "cmd": "obuntu-launch browser" },
-                { "category": "Apps", "keys": "Super+Shift+T", "desc": "Launch system monitor", "cmd": "obuntu-launch terminal --float btop" },
-                { "category": "AI", "keys": "Super+A", "desc": "Instant AI Ask & Command bar", "cmd": "obuntu-ai overlay" },
-                { "category": "AI", "keys": "Super+Ctrl+X", "desc": "Open Obuntu AI Hub", "cmd": "obuntu-ai panel" },
-                { "category": "Panels", "keys": "Super+Ctrl+V", "desc": "Clipboard history", "cmd": "obuntu-clipboard pick" },
-                { "category": "Panels", "keys": "Super+Ctrl+S", "desc": "Security Center", "cmd": "obuntu-security center open overview" },
-                { "category": "Panels", "keys": "Super+Ctrl+Alt+S", "desc": "Obuntu Setup & Themes", "cmd": "obuntu-setup" },
-                { "category": "Capture", "keys": "Print / Super+Shift+S", "desc": "Screenshot region", "cmd": "obuntu-capture region" },
-                { "category": "Security", "keys": "Win+L", "desc": "Windows Lock Screen (always preserved)", "cmd": "hyprlock" }
-            ]);
-            println!("{}", serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into()));
+            let cur_dir = default_state_root().join("current");
+            let wm_cfg = WmUserConfig::load_or_create(&cur_dir);
+            let st = load_keys_state();
+            let payload = build_list_json(&st, &wm_cfg.custom_unbinds, &wm_cfg.custom_binds);
+            println!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()));
             Ok(())
         }
         "disabled" => {
-            println!("[]");
+            let cur_dir = default_state_root().join("current");
+            let wm_cfg = WmUserConfig::load_or_create(&cur_dir);
+            let st = load_keys_state();
+            let (_, off) = resolve_live_bindings(&st, &wm_cfg.custom_unbinds, &wm_cfg.custom_binds);
+            println!("{}", serde_json::to_string(&off).unwrap_or_else(|_| "[]".into()));
             Ok(())
         }
-        "capture-guard" => Ok(()),
+        "actions" => {
+            let acts = build_actions_json();
+            println!("{}", serde_json::to_string(&acts).unwrap_or_else(|_| "[]".into()));
+            Ok(())
+        }
+        "--plain" | "plain" => {
+            let cur_dir = default_state_root().join("current");
+            let wm_cfg = WmUserConfig::load_or_create(&cur_dir);
+            let st = load_keys_state();
+            print!("{}", format_plain_shortcuts(&st, &wm_cfg.custom_unbinds, &wm_cfg.custom_binds));
+            Ok(())
+        }
+        "set" => {
+            let id = args.get(1).map(String::as_str).unwrap_or("");
+            let to = flag_val("--to").unwrap_or_default();
+            let mut st = load_keys_state();
+            match apply_set_shortcut(&mut st, id, &to, conflict_mode()) {
+                RemapOutcome::Ok { combo } => {
+                    save_keys_state(&st)?;
+                    let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "combo": combo, "sourced": true })
+                    );
+                    Ok(())
+                }
+                RemapOutcome::Conflict { combo, conflicts } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "combo": combo, "conflicts": conflicts })
+                    );
+                    std::process::exit(3);
+                }
+                RemapOutcome::Error(err) => {
+                    println!("{}", serde_json::json!({ "ok": false, "error": err }));
+                    Err(err)
+                }
+            }
+        }
+        "add" => {
+            let to = flag_val("--to").unwrap_or_default();
+            let dispatcher = flag_val("--dispatcher").unwrap_or_else(|| "exec".into());
+            let arg = flag_val("--arg").unwrap_or_default();
+            let desc = flag_val("--desc").unwrap_or_else(|| arg.clone());
+            let category = flag_val("--category").unwrap_or_else(|| "Your shortcuts".into());
+            let mut st = load_keys_state();
+            match apply_add_shortcut(&mut st, &to, &dispatcher, &arg, &desc, &category, conflict_mode()) {
+                RemapOutcome::Ok { combo } => {
+                    save_keys_state(&st)?;
+                    let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": true, "combo": combo, "sourced": true })
+                    );
+                    Ok(())
+                }
+                RemapOutcome::Conflict { combo, conflicts } => {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "ok": false, "combo": combo, "conflicts": conflicts })
+                    );
+                    std::process::exit(3);
+                }
+                RemapOutcome::Error(err) => {
+                    println!("{}", serde_json::json!({ "ok": false, "error": err }));
+                    Err(err)
+                }
+            }
+        }
+        "disable" => {
+            let id = args.get(1).map(String::as_str).unwrap_or("");
+            let mut st = load_keys_state();
+            match apply_disable_shortcut(&mut st, id) {
+                Ok(()) => {
+                    save_keys_state(&st)?;
+                    let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+                    println!("{}", serde_json::json!({ "ok": true, "sourced": true }));
+                    Ok(())
+                }
+                Err(err) => {
+                    println!("{}", serde_json::json!({ "ok": false, "error": err }));
+                    Err(err)
+                }
+            }
+        }
+        "enable" => {
+            let ident = args.get(1).map(String::as_str).unwrap_or("");
+            let mut st = load_keys_state();
+            match apply_enable_shortcut(&mut st, ident) {
+                Ok(()) => {
+                    save_keys_state(&st)?;
+                    let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+                    println!("{}", serde_json::json!({ "ok": true, "sourced": true }));
+                    Ok(())
+                }
+                Err(err) => {
+                    println!("{}", serde_json::json!({ "ok": false, "error": err }));
+                    Err(err)
+                }
+            }
+        }
+        "reset" => {
+            let id = args.get(1).map(String::as_str).unwrap_or("--all");
+            let mut st = load_keys_state();
+            match apply_reset_shortcut(&mut st, id) {
+                Ok(()) => {
+                    save_keys_state(&st)?;
+                    let _ = win_ops::send_wm_ipc(&WmCommand::ReloadConfig);
+                    println!("{}", serde_json::json!({ "ok": true, "sourced": true }));
+                    Ok(())
+                }
+                Err(err) => {
+                    println!("{}", serde_json::json!({ "ok": false, "error": err }));
+                    Err(err)
+                }
+            }
+        }
+        "capture-guard" => {
+            let timeout = flag_val("--timeout")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(10);
+            let _ = win_ops::send_wm_ipc(&WmCommand::SetKeyCapture {
+                enabled: true,
+                timeout_secs: timeout,
+            });
+            Ok(())
+        }
+        "capture-end" => {
+            let _ = win_ops::send_wm_ipc(&WmCommand::SetKeyCapture {
+                enabled: false,
+                timeout_secs: 0,
+            });
+            Ok(())
+        }
         _ => {
             if !try_qs_ipc("shortcuts", "toggle", &[]) {
                 let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--cheatsheet"]);
@@ -1881,6 +2069,78 @@ fn handle_obuntu_update(args: &[String]) -> Result<(), String> {
         ..Default::default()
     });
     Ok(())
+}
+
+fn handle_obuntu_mic_level(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let state_path = obuntu_win_core::theme::default_state_root().join("state/mic-level.json");
+    let mut enabled = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+    match sub {
+        "on" | "off" => {
+            enabled = sub == "on";
+            if let Some(p) = state_path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let _ = std::fs::write(&state_path, serde_json::json!({ "enabled": enabled }).to_string());
+            println!("{}", serde_json::json!({ "ok": true, "enabled": enabled }));
+            Ok(())
+        }
+        "test" => {
+            let secs = args
+                .iter()
+                .position(|a| a == "--seconds")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5)
+                .clamp(1, 15);
+            let ticks = secs * 10;
+            let mut max_db = -120.0f32;
+            let mut total_clipped = 0u32;
+            let mut out = std::io::stdout().lock();
+            for _ in 0..ticks {
+                let (_, db) = win_native::sample_default_mic_peak_dbfs().unwrap_or((0.0, -120.0));
+                if db > max_db {
+                    max_db = db;
+                }
+                let clip = u32::from(db >= -1.0);
+                total_clipped += clip;
+                let _ = writeln!(out, "{}", serde_json::json!({ "level": (db * 10.0).round() / 10.0, "clipped": clip }));
+                let _ = out.flush();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let verdict = if total_clipped > 0 {
+                format!("Microphone clipped ({total_clipped} peak(s), max {:.1} dBFS). Lower input gain slightly.", max_db)
+            } else if max_db < -50.0 {
+                "Very quiet: no microphone signal detected. Check mute or input device.".into()
+            } else {
+                format!("Microphone sounds clear (peak {:.1} dBFS, zero clipping).", max_db)
+            };
+            let _ = writeln!(out, "{}", serde_json::json!({ "text": verdict }));
+            let _ = out.flush();
+            Ok(())
+        }
+        _ => {
+            let available = win_native::sample_default_mic_peak_dbfs().is_some();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": available,
+                    "enabled": enabled,
+                    "cards": if available {
+                        vec![serde_json::json!({ "name": "Windows Core Audio Capture", "codec": "WASAPI" })]
+                    } else {
+                        Vec::new()
+                    }
+                })
+            );
+            Ok(())
+        }
+    }
 }
 
 fn handle_obuntu_optional_json(cmd: &str, _args: &[String]) -> Result<(), String> {
