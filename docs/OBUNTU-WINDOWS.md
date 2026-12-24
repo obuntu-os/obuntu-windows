@@ -4,7 +4,9 @@
 
 Obuntu for Windows brings Obuntu Linux's exact philosophy to existing Windows 10/11 machines: strip consumer bloat, telemetry, and expensive desktop shells (`explorer.exe`, `SearchHost`, `Widgets`, `msedgewebview2`, `StartMenuExperienceHost`, `OneDrive`, `SysMain`, `WSearch`, `DiagTrack`) to drastically cut default idle RAM, while keeping genuine Windows Update, Defender, Firewall, BitLocker, TPM 2.0, and Secure Boot 100% intact.
 
-> **Honest status:** **Tested** (2026-12-24, tracked in [feature-status.json](feature-status.json)). Verified end-to-end in a disposable Windows Server 2025 VM (PR #355: **12/12 `vm-verify`**, 22/22 Windows AI policies, live Microsoft Edge purge, `+1.30 GB` disk reclaimed, `explorer.exe` = `0 MB`, 7/7 security audit, full rollback verified) and live (elevated) on `DESKTOP-C3CGFUR` (Windows 11 Home 26H2 build 26300: **12/12 `vm-verify`**, **7/7 `audit` PASS** with `AllowTelemetry=0` & `AutoRestartShell=0`, `ObuntuWinShellWatchdog` active in Session 1, visible `24px` flush obsidian Top Bar & `36px` monochrome vector Command Dock, `34/34` optional zero-WSL Obuntu command shims, RAM drop `-1,748 MB`, cumulative **`+13.02 GB` disk reclaimed**, `explorer.exe = 0 MB`, Windows Update / Defender / Firewall / UAC all intact).
+> **Honest status:** **Tested** (2026-12-24). Verified end-to-end in disposable Windows Server 2025 VMs:
+> - `obuntu-os/flea` (`feat/windows-layer`, PR #1, run `51624137985`): native MSVC `flea.exe` + `flea-gui.exe`, canonical `keys.toml` & `i18n/en/flea.json`, upstream `examples/plugins/checksums` Protocol v1 handshake **100% GREEN**.
+> - `obuntu-os/obuntu-windows` (`main`, run `51625019772`): **14/14 `vm-verify`**, `slim --compact-os --winsxs --dry-run`, `linux enable` + `linux shell "uname -a && free && dpkg -l"`, live Explorer-free `apply`, `0 MB explorer.exe`, **7/7 security audit**, and full rollback **100% GREEN**.
 
 ---
 
