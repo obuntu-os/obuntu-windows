@@ -311,6 +311,11 @@ extern "system" {
         properties: *mut EventTraceProperties,
         control_code: u32,
     ) -> u32;
+    fn QueryAllTracesW(
+        property_array: *mut *mut EventTraceProperties,
+        property_array_count: u32,
+        logger_count: *mut u32,
+    ) -> u32;
 }
 
 /// Immediately stops a live ETW trace session by name via `advapi32!ControlTraceW(STOP)`.
@@ -331,6 +336,133 @@ pub fn stop_etw_session_native(session_name: &str) -> bool {
     let name_w = to_wide(session_name);
     let rc = unsafe { ControlTraceW(0, name_w.as_ptr(), props, EVENT_TRACE_CONTROL_STOP) };
     rc == 0
+}
+
+/// Enumerates all live ETW sessions via `advapi32!QueryAllTracesW` and stops any whose name
+/// starts with one of `prefixes` (e.g. `Terminal-Services-LSM-ApplicationLag-`).
+/// Strictly refuses Defender/Security/EventLog sessions. Zero PowerShell!
+pub fn stop_etw_sessions_by_prefix_native(prefixes: &[&str]) -> usize {
+    const MAX_SESSIONS: usize = 64;
+    const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
+    let hdr_sz = std::mem::size_of::<EventTraceProperties>();
+    let elem_sz = hdr_sz + 2048;
+    let mut backing: Vec<Vec<u8>> = (0..MAX_SESSIONS)
+        .map(|_| {
+            let mut b = vec![0u8; elem_sz];
+            let p = b.as_mut_ptr() as *mut EventTraceProperties;
+            unsafe {
+                (*p).wnode_buffer_size = elem_sz as u32;
+                (*p).wnode_flags = WNODE_FLAG_TRACED_GUID;
+                (*p).logger_name_offset = hdr_sz as u32;
+                (*p).log_file_name_offset = (hdr_sz + 1024) as u32;
+            }
+            b
+        })
+        .collect();
+    let mut ptrs: Vec<*mut EventTraceProperties> = backing
+        .iter_mut()
+        .map(|b| b.as_mut_ptr() as *mut EventTraceProperties)
+        .collect();
+    let mut count = 0u32;
+    let rc = unsafe { QueryAllTracesW(ptrs.as_mut_ptr(), MAX_SESSIONS as u32, &mut count) };
+    if rc != 0 && rc != 234 {
+        return 0;
+    }
+    let mut stopped = 0usize;
+    let n = (count as usize).min(MAX_SESSIONS);
+    for b in &backing[..n] {
+        let p = b.as_ptr() as *const EventTraceProperties;
+        let off = unsafe { (*p).logger_name_offset as usize };
+        if off == 0 || off + 2 > b.len() {
+            continue;
+        }
+        let u16s: Vec<u16> = b[off..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0)
+            .collect();
+        let name = String::from_utf16_lossy(&u16s);
+        let low = name.to_ascii_lowercase();
+        if low.contains("defender") || low.contains("security") || low.contains("eventlog") || low.contains("mpwpp") {
+            continue;
+        }
+        if prefixes.iter().any(|pre| low.starts_with(&pre.to_ascii_lowercase())) {
+            if stop_etw_session_native(&name) {
+                stopped += 1;
+            }
+        }
+    }
+    stopped
+}
+
+/// Dynamically disables enabled OEM telemetry/updater scheduled tasks (NVIDIA NvTmRep/NvTmMon/
+/// NvProfileUpdater, HP Analytics/Telemetry) natively via `schtasks.exe` (zero PowerShell!).
+/// Strictly never touches Windows Update, Defender, BitLocker, or Time Synchronization tasks.
+pub fn disable_oem_telemetry_tasks_native() -> usize {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut disabled = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let mut parts = line.split("\",\"");
+        let task = parts
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('"')
+            .trim_end_matches('"')
+            .trim();
+        let _next_run = parts.next();
+        let status = parts
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('"')
+            .trim_end_matches('"')
+            .trim();
+        if task.is_empty() || status.eq_ignore_ascii_case("Disabled") || !seen.insert(task.to_string()) {
+            continue;
+        }
+        let low = task.to_ascii_lowercase();
+        // Hard safety guard: never touch core Windows security/update/time tasks
+        if low.contains("windowsupdate")
+            || low.contains("defender")
+            || low.contains("bitlocker")
+            || low.contains("time synchronization")
+            || low.contains("obuntu")
+        {
+            continue;
+        }
+        let is_oem_telemetry = low.starts_with(r"\nvtmrep")
+            || low.starts_with(r"\nvtmmon")
+            || low.starts_with(r"\nvprofileupdater")
+            || low.starts_with(r"\nvnode")
+            || low.starts_with(r"\hp\hp analytics")
+            || low.starts_with(r"\hp\hp telemetry")
+            || low.starts_with(r"\hp\hp app helper")
+            || low.starts_with(r"\hp\hp system info")
+            || low.starts_with(r"\intel\intel telemetry")
+            || low.contains("microsoftedgeupdate");
+        if is_oem_telemetry {
+            let ok = Command::new("schtasks.exe")
+                .args(["/Change", "/TN", task, "/Disable"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                disabled += 1;
+            }
+        }
+    }
+    disabled
 }
 
 // ============================================================================

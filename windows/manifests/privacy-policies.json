@@ -28,6 +28,22 @@
     },
     {
       "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
+      "name": "LimitDiagnosticLogCollection",
+      "type": "DWord",
+      "value": 1,
+      "description": "Prevent diagnostic log archive collection bloat"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection",
+      "name": "LimitDumpCollection",
+      "type": "DWord",
+      "value": 1,
+      "description": "Prevent large diagnostic dump collection"
+    },
+    {
+      "category": "telemetry",
       "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting",
       "name": "Disabled",
       "type": "DWord",
@@ -36,11 +52,35 @@
     },
     {
       "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting",
+      "name": "DontSendAdditionalData",
+      "type": "DWord",
+      "value": 1,
+      "description": "Stop WER from attaching memory/log payloads"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting",
+      "name": "LoggingDisabled",
+      "type": "DWord",
+      "value": 1,
+      "description": "Stop WER from writing disk log archives"
+    },
+    {
+      "category": "telemetry",
       "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat",
       "name": "AITEnable",
       "type": "DWord",
       "value": 0,
       "description": "Disable Application Impact Telemetry"
+    },
+    {
+      "category": "telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat",
+      "name": "DisablePCA",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Program Compatibility Assistant background tracking"
     },
     {
       "category": "telemetry",
@@ -129,6 +169,22 @@
       "type": "DWord",
       "value": 2,
       "description": "Force-deny idle background UWP apps (prevents RuntimeBroker RAM sprawl; Win32 services, Defender, Update & foreground apps unaffected)"
+    },
+    {
+      "category": "ram_bloat",
+      "path": "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
+      "name": "GlobalUserDisabled",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable per-user background UWP app wakeups (foreground apps unaffected)"
+    },
+    {
+      "category": "ram_bloat",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
+      "name": "AllowCrossDeviceResume",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Windows 11 CrossDeviceResume background phone-continuity daemon"
     },
     {
       "category": "telemetry",
@@ -369,6 +425,22 @@
       "type": "DWord",
       "value": 0,
       "description": "Stop Edge from staying resident in RAM after closing"
+    },
+    {
+      "category": "browser_edge",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "EdgeShoppingAssistantEnabled",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Edge shopping assistant background tracker"
+    },
+    {
+      "category": "browser_edge",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge",
+      "name": "ShowRecommendationsEnabled",
+      "type": "DWord",
+      "value": 0,
+      "description": "Disable Edge recommendation promos"
     },
     {
       "category": "browser_chrome",

@@ -1647,10 +1647,26 @@ fn boot_optimize_greeter_zero_powershell_and_expanded_service_guards() {
     }
     assert!(svcs.safe_oem_services().contains(&"HotKeyServiceUWP"));
     assert!(svcs.safe_oem_services().contains(&"LanWlanWwanSwitchingServiceUWP"));
+    assert!(svcs.safe_oem_services().contains(&"NvTelemetryContainer"));
     assert!(svcs.safe_autologgers().contains(&"1DSListener"));
     assert!(svcs.safe_autologgers().contains(&"8696EAC4-1288-4288-A4EE-49EE431B0AD9"));
+    assert!(svcs.safe_autologgers().contains(&"ReFSLog"));
+    assert!(svcs.safe_autologgers().contains(&"WiFiSession"));
+    assert!(svcs.safe_autologgers().contains(&"RadioMgr"));
+    assert!(svcs.safe_autologgers().contains(&"WINNETESP"));
+    assert!(svcs.safe_autologgers().contains(&"MoUxCoreWorker"));
     assert!(svcs.is_protected_autologger("EventLog-Security"));
     assert!(svcs.is_protected_autologger("DefenderApiLogger"));
+    assert!(svcs.services.iter().any(|s| s.name == "W32Time" && s.target_startup == "Manual"));
+    assert!(svcs.services.iter().any(|s| s.name == "iphlpsvc" && s.target_startup == "Manual"));
+    assert!(svcs.services.iter().any(|s| s.name == "CscService" && s.target_startup == "Disabled"));
+    assert!(svcs.services.iter().any(|s| s.name == "DusmSvc" && s.target_startup == "Disabled"));
+    assert!(svcs.services.iter().any(|s| s.name == "CDPSvc" && s.target_startup == "Disabled"));
+    let priv_manifest = PrivacyManifest::embedded().unwrap();
+    assert!(priv_manifest.registry_policies.iter().any(|p| p.name == "DODownloadMode" && p.value == 0));
+    assert!(priv_manifest.registry_policies.iter().any(|p| p.name == "LetAppsRunInBackground" && p.value == 2));
+    assert!(priv_manifest.registry_policies.iter().any(|p| p.name == "AllowCrossDeviceResume" && p.value == 0));
+    assert!(priv_manifest.registry_policies.iter().any(|p| p.name == "DisablePCA" && p.value == 1));
 
     // 2. Boot Diagnostics Event 100 & Event 101 XML parsers
     let sample_100 = r#"<Events><Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData>

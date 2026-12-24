@@ -1339,6 +1339,12 @@ pub fn prune_safe_autologgers(dry_run: bool) -> usize {
             }
         }
     }
+    if !dry_run {
+        let dyn_stopped = crate::win_native::stop_etw_sessions_by_prefix_native(&[
+            "Terminal-Services-LSM-ApplicationLag-",
+        ]);
+        touched += dyn_stopped;
+    }
     if dry_run {
         println!(
             "[dry-run] [slim] Would prune up to {touched} telemetry ETW AutoLoggers (reclaims 40-100 MB Non-Paged Kernel Pool; Defender/Security EventLog strictly protected)"
@@ -1672,7 +1678,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
     }
 
     // 2. Eliminate Memory Compression / Page Combining / ApplicationPreLaunch (MMAgent)
-    //    Run each flag individually so Windows 11 Home never aborts on an unsupported flag,
+    //    Fast-path avoids PowerShell completely when Memory Compression is already off (0 MB),
     //    plus safe zero-security-impact kernel memory & DWM transparency footprint tuning.
     let mut mmagent_disabled = false;
     if opts.disable_mmagent {
@@ -1680,16 +1686,28 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             println!("[dry-run] [slim] Would disable MMAgent flags individually + apply safe kernel memory footprint tuning");
             mmagent_disabled = true;
         } else {
-            let ps = "foreach ($f in @('-MemoryCompression','-PageCombining','-ApplicationPreLaunch','-OperationAPI')) { \
-                        try { Invoke-Expression (\"Disable-MMAgent $f -ErrorAction Stop\") | Out-Null } catch {} \
-                      }; \
-                      $mc = (Get-MMAgent -ErrorAction SilentlyContinue).MemoryCompression; \
-                      if ($mc -eq $false) { exit 0 } else { exit 1 }";
-            let ok = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let already_off = before.mem_compression_mb == 0
+                && reg_query_dword(
+                    r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+                    "EnableSuperfetch",
+                ) == Some(0)
+                && reg_query_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\SysMain", "Start")
+                    == Some(4);
+            let ok = if already_off {
+                true
+            } else {
+                let ps = "foreach ($f in @('-MemoryCompression','-PageCombining','-ApplicationPreLaunch','-OperationAPI')) { \
+                            try { Invoke-Expression (\"Disable-MMAgent $f -ErrorAction Stop\") | Out-Null } catch {} \
+                          }; \
+                          $mc = (Get-MMAgent -ErrorAction SilentlyContinue).MemoryCompression; \
+                          if ($mc -eq $false) { exit 0 } else { exit 1 }";
+                Command::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            };
             mmagent_disabled = ok;
             // Safe kernel memory tuning (allows idle kernel drivers to page out, caps NTFS cache & disables SysMain prefetch)
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 0);
@@ -1698,7 +1716,24 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnableSuperfetch", 0);
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", 0);
             let _ = reg_set_dword(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
-            println!("[slim] MMAgent MemoryCompression disabled (verified_off={ok}) + kernel memory & DWM transparency tuned.");
+            println!(
+                "[slim] MMAgent MemoryCompression disabled (verified_off={ok}, zero_ps_fastpath={already_off}) + kernel memory & DWM transparency tuned."
+            );
+        }
+    }
+
+    // 2b. Apply zero-security-loss RAM/telemetry policies (DoSvc HTTP-only DODownloadMode=0,
+    //     deny idle UWP background wakeups LetAppsRunInBackground=2, Edge StartupBoost/BackgroundMode off,
+    //     CrossDeviceResume/PCA/WER/ActivityFeed off)
+    if let Ok(privacy) = PrivacyManifest::embedded() {
+        let mut applied_pol = 0usize;
+        for p in &privacy.registry_policies {
+            if apply_registry_policy(p, dry_run).is_ok() {
+                applied_pol += 1;
+            }
+        }
+        if !dry_run {
+            println!("[slim] Applied {applied_pol} zero-telemetry & background-RAM-bloat policies (DoSvc HTTP-only, UWP background off, Edge/WER/PCA/CrossDeviceResume off).");
         }
     }
 
@@ -1746,6 +1781,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                     .creation_flags(CREATE_NO_WINDOW)
                     .output();
             }
+            let oem_tasks_disabled = crate::win_native::disable_oem_telemetry_tasks_native();
 
             // Stop & disable OEM telemetry/bloat services if present
             for &oem in &oem_svcs {
@@ -1755,7 +1791,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 let _ = set_service_start_mode(oem, "disabled", true);
             }
             println!(
-                "[slim] Slimmed {} non-security services, {} per-user templates, and {} OEM telemetry services.",
+                "[slim] Slimmed {} non-security services, {} per-user templates, {} OEM services, and {oem_tasks_disabled} dynamic OEM telemetry tasks.",
                 deep_svcs.len(),
                 per_user.len(),
                 oem_svcs.len()
@@ -1830,12 +1866,15 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             // Keep Intel/AMD mobile CPUs crisp & turbo-ready on AC power (eliminates 1.8 GHz Balanced sluggishness without affecting battery)
             let _ = Command::new("powercfg.exe")
                 .args(["/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "PERFBOOSTMODE", "2"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             let _ = Command::new("powercfg.exe")
                 .args(["/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "CPMINCORES", "100"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             let _ = Command::new("powercfg.exe")
                 .args(["/setactive", "SCHEME_CURRENT"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             // Interactive foreground responsiveness & zero artificial menu/focus lag (Microsoft official desktop knobs)
             let _ = reg_set_dword(
@@ -1866,11 +1905,17 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
             let _ = reg_set_dword(mm_key, "ClearPageFileAtShutdown", 0);
             let _ = Command::new("fsutil.exe")
                 .args(["behavior", "set", "disablelastaccess", "1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = Command::new("fsutil.exe")
+                .args(["behavior", "set", "disable8dot3", "1"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             let _ = Command::new("fsutil.exe")
                 .args(["behavior", "set", "memoryusage", "2"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            println!("[slim] Stripped DWM transparency/animation overhead, tuned Memory Management & disabled NTFS LastAccess writes.");
+            println!("[slim] Stripped DWM transparency/animation overhead, tuned Memory Management & disabled NTFS LastAccess + 8.3 short-name writes.");
         }
     }
 
@@ -1892,7 +1937,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 6. Remove verified unused Windows Optional Capabilities (FODs)
+    // 6. Remove verified unused Windows Optional Capabilities (FODs) — pre-query once so already-absent caps take 0s!
     let cap_count = svcs.safe_capabilities_remove.len();
     if opts.remove_capabilities && cap_count > 0 {
         if dry_run {
@@ -1900,18 +1945,39 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "[dry-run] [slim] Would remove up to {cap_count} unused Windows Optional Capabilities (StepsRecorder, QuickAssist, IE11, WordPad, FaxScan, WMP, OneSync)"
             );
         } else {
-            // Native dism.exe capability sweep (zero PowerShell!)
+            let installed_caps_table = Command::new("dism.exe")
+                .args(["/Online", "/Get-Capabilities", "/Format:Table"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut removed_caps = 0usize;
             for cap in &svcs.safe_capabilities_remove {
-                let _ = Command::new("dism.exe")
-                    .args(["/Online", "/Remove-Capability", &format!("/CapabilityName:{cap}"), "/Quiet", "/NoRestart"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                let cap_low = cap.to_ascii_lowercase();
+                let is_installed = installed_caps_table.is_empty()
+                    || installed_caps_table.lines().any(|l| {
+                        let t = l.trim();
+                        t.starts_with(&cap_low) && t.contains("installed") && !t.contains("not present")
+                    });
+                if !is_installed {
+                    continue;
+                }
+                let arg = format!("/CapabilityName:{cap}");
+                if run_bounded_cmd(
+                    "dism.exe",
+                    &["/Online", "/Remove-Capability", &arg, "/Quiet", "/NoRestart"],
+                    180,
+                ) {
+                    removed_caps += 1;
+                }
             }
-            println!("[slim] Swept {cap_count} unused Windows Optional Capabilities via dism.exe.");
+            println!("[slim] Swept unused Windows Optional Capabilities via dism.exe ({removed_caps} newly removed of {cap_count} checked).");
         }
     }
 
-    // 6b. Remove payload of unused non-security Windows Optional Features (/Remove strips WinSxS payload)
+    // 6b. Remove payload of unused non-security Windows Optional Features — pre-query once so already-disabled features take 0s!
     let opt_feat_count = svcs.safe_optional_features_remove.len();
     if opts.remove_optional_features && opt_feat_count > 0 {
         if dry_run {
@@ -1919,17 +1985,41 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "[dry-run] [slim] Would disable & remove payload (/Remove) for {opt_feat_count} unused optional features (XPS, WorkFolders, WMP, SMB1, IE11, Recall, SearchEngine)"
             );
         } else {
+            let features_table = Command::new("dism.exe")
+                .args(["/Online", "/Get-Features", "/Format:Table"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut removed_feats = 0usize;
             for feat in &svcs.safe_optional_features_remove {
-                let _ = Command::new("dism.exe")
-                    .args(["/Online", "/Disable-Feature", &format!("/FeatureName:{feat}"), "/Remove", "/Quiet", "/NoRestart"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                let feat_low = feat.to_ascii_lowercase();
+                let is_enabled = features_table.is_empty()
+                    || features_table.lines().any(|l| {
+                        let mut cols = l.split('|').map(str::trim);
+                        let name = cols.next().unwrap_or("");
+                        let state = cols.next().unwrap_or("");
+                        name == feat_low && state == "enabled"
+                    });
+                if !is_enabled {
+                    continue;
+                }
+                let arg = format!("/FeatureName:{feat}");
+                if run_bounded_cmd(
+                    "dism.exe",
+                    &["/Online", "/Disable-Feature", &arg, "/Remove", "/Quiet", "/NoRestart"],
+                    180,
+                ) {
+                    removed_feats += 1;
+                }
             }
-            println!("[slim] Removed payloads for {opt_feat_count} unused Windows Optional Features via dism.exe.");
+            println!("[slim] Swept unused Windows Optional Features via dism.exe ({removed_feats} newly removed of {opt_feat_count} checked).");
         }
     }
 
-    // 6c. Sweep OEM consumer bloatware AppX packages (strictly filtered against protected_never_remove)
+    // 6c. Sweep OEM consumer bloatware AppX packages (pre-checks native Registry list first -> 0 PowerShell spawns when clean!)
     let oem_appx_count = svcs.oem_bloat_appx_patterns.len();
     if opts.purge_oem_appx && oem_appx_count > 0 {
         if dry_run {
@@ -1937,35 +2027,55 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 "[dry-run] [slim] Would uninstall OEM consumer bloatware AppX matching {oem_appx_count} patterns (GPU/Audio/Security packages protected)"
             );
         } else if let Ok(appx) = BloatAppxManifest::embedded() {
-            let safe_pats: Vec<String> = svcs
+            let safe_pats_raw: Vec<&str> = svcs
                 .oem_bloat_appx_patterns
                 .iter()
                 .filter(|p| !appx.is_protected(p))
-                .map(|p| format!("'{}'", p.replace('\'', "")))
+                .map(String::as_str)
                 .collect();
-            let prot_lits: Vec<String> = appx
-                .protected_never_remove
-                .iter()
-                .map(|p| format!("'{}'", p.replace('\'', "")))
-                .collect();
-            let ps = format!(
-                "$pats = @({}); $prot = @({}); \
-                 foreach ($p in (Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)) {{ \
-                   $n = $p.Name; \
-                   $hit = $false; foreach ($pat in $pats) {{ if ($n -like ('*' + $pat + '*')) {{ $hit = $true; break }} }}; \
-                   if (-not $hit) {{ continue }}; \
-                   $isProt = $false; foreach ($g in $prot) {{ if ($n -like ('*' + $g + '*')) {{ $isProt = $true; break }} }}; \
-                   if ($isProt) {{ continue }}; \
-                   Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue; \
-                   Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue; \
-                 }}",
-                safe_pats.join(","),
-                prot_lits.join(",")
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .output();
-            println!("[slim] Swept OEM consumer bloatware AppX ({oem_appx_count} patterns, protected guard active).");
+            let installed_names = crate::win_native::list_installed_appx_names_native();
+            let has_oem_match = installed_names.is_empty()
+                || installed_names.iter().any(|pkg| {
+                    if appx.is_protected(pkg) {
+                        return false;
+                    }
+                    let low = pkg.to_ascii_lowercase();
+                    safe_pats_raw
+                        .iter()
+                        .any(|pat| low.contains(&pat.to_ascii_lowercase()))
+                });
+            if !has_oem_match {
+                println!("[slim] Zero OEM consumer bloatware AppX installed ({oem_appx_count} patterns verified natively, 0 PowerShell spawns).");
+            } else {
+                let safe_pats: Vec<String> = safe_pats_raw
+                    .iter()
+                    .map(|p| format!("'{}'", p.replace('\'', "")))
+                    .collect();
+                let prot_lits: Vec<String> = appx
+                    .protected_never_remove
+                    .iter()
+                    .map(|p| format!("'{}'", p.replace('\'', "")))
+                    .collect();
+                let ps = format!(
+                    "$pats = @({}); $prot = @({}); \
+                     foreach ($p in (Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)) {{ \
+                       $n = $p.Name; \
+                       $hit = $false; foreach ($pat in $pats) {{ if ($n -like ('*' + $pat + '*')) {{ $hit = $true; break }} }}; \
+                       if (-not $hit) {{ continue }}; \
+                       $isProt = $false; foreach ($g in $prot) {{ if ($n -like ('*' + $g + '*')) {{ $isProt = $true; break }} }}; \
+                       if ($isProt) {{ continue }}; \
+                       Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue; \
+                       Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue; \
+                     }}",
+                    safe_pats.join(","),
+                    prot_lits.join(",")
+                );
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                println!("[slim] Swept OEM consumer bloatware AppX ({oem_appx_count} patterns, protected guard active).");
+            }
         }
     }
 
@@ -1983,26 +2093,43 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
     let (caches_files_removed, caches_mb_reclaimed) = if opts.clean_caches {
         let (f, mb) = clean_disk_caches_with_age(3600, dry_run);
         if !dry_run {
-            // Pure Rust CBS log (>24h) & Delivery Optimization cache cleanup (zero PowerShell!)
-            if let Ok(rd) = std::fs::read_dir(r"C:\Windows\Logs\CBS") {
-                let cutoff = std::time::SystemTime::now()
-                    .checked_sub(Duration::from_secs(86_400))
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("log")).unwrap_or(false) {
-                        if let Ok(m) = p.metadata() {
-                            if m.modified().map(|t| t < cutoff).unwrap_or(false) {
-                                let _ = std::fs::remove_file(&p);
+            // Pure Rust CBS/DISM logs (>24h), WER report dumps, stale Prefetch (SysMain off) & Delivery Optimization cache cleanup (zero PowerShell!)
+            let cutoff = std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(86_400))
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            for log_dir in [r"C:\Windows\Logs\CBS", r"C:\Windows\Logs\DISM"] {
+                if let Ok(rd) = std::fs::read_dir(log_dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("log")).unwrap_or(false) {
+                            if let Ok(m) = p.metadata() {
+                                if m.modified().map(|t| t < cutoff).unwrap_or(false) {
+                                    let _ = std::fs::remove_file(&p);
+                                }
                             }
                         }
                     }
                 }
             }
-            if let Ok(rd) = std::fs::read_dir(r"C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache") {
+            for clear_dir in [
+                r"C:\Windows\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
+                r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue",
+                r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive",
+            ] {
+                if let Ok(rd) = std::fs::read_dir(clear_dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                    }
+                }
+            }
+            // Clear dead .pf prefetch files (SysMain & EnablePrefetcher=0 are disabled)
+            if let Ok(rd) = std::fs::read_dir(r"C:\Windows\Prefetch") {
                 for e in rd.flatten() {
                     let p = e.path();
-                    let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("pf")).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&p);
+                    }
                 }
             }
         }

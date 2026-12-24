@@ -159,7 +159,14 @@
     "IntelRST",
     "Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace",
     "CldFltLog",
-    "WiFiDriverIHVSession"
+    "WiFiDriverIHVSession",
+    "ReFSLog",
+    "WiFiSession",
+    "RadioMgr",
+    "WINNETESP",
+    "MoUxCoreWorker",
+    "SpoolerLogger",
+    "EventLog-AirSpaceChannel"
   ],
   "oem_bloat_services_disable": [
     "HPAudioAnalytics",
@@ -200,12 +207,11 @@
     "ASUSLinkNear",
     "ASUSLinkRemote",
     "AGSService",
-    "AGMService"
+    "AGMService",
+    "NvTelemetryContainer"
   ],
   "boot_delayed_services": [
-    "iphlpsvc",
     "valWBFPolicyService",
-    "W32Time",
     "FontCache",
     "CodexSandboxService.OpenAI.Codex",
     "CoworkVMService"
@@ -286,10 +292,10 @@
     {
       "name": "WerSvc",
       "display": "Windows Error Reporting Service",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "telemetry",
-      "reason": "Prevents automatic crash dump uploads (matches stripping apport/whoopsie on Obuntu)"
+      "reason": "Prevents crash-triggered WerFault stalls and dump uploads (matches stripping apport/whoopsie on Obuntu)"
     },
     {
       "name": "MapsBroker",
@@ -390,10 +396,10 @@
     {
       "name": "CDPSvc",
       "display": "Connected Devices Platform Service",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "bloat",
-      "reason": "Cross-device sync/Nearby sharing background RAM hog"
+      "reason": "Stops trigger-started cross-device sync/Nearby sharing svchost RAM hog"
     },
     {
       "name": "XblAuthManager",
@@ -599,10 +605,10 @@
     {
       "name": "wercplsupport",
       "display": "Problem Reports Control Panel Support",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "telemetry",
-      "reason": "Error reporting control panel helper"
+      "reason": "Companion to disabled WerSvc error reporting host"
     },
     {
       "name": "fhsvc",
@@ -663,18 +669,18 @@
     {
       "name": "WdiSystemHost",
       "display": "Diagnostic System Host",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "telemetry",
-      "reason": "Diagnostic policy helper host"
+      "reason": "Companion to disabled DPS diagnostic policy host"
     },
     {
       "name": "WdiServiceHost",
       "display": "Diagnostic Service Host",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "telemetry",
-      "reason": "Diagnostic policy helper host"
+      "reason": "Companion to disabled DPS diagnostic policy host"
     },
     {
       "name": "whesvc",
@@ -735,18 +741,18 @@
     {
       "name": "NcdAutoSetup",
       "display": "Network Connected Devices Auto-Setup",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Start on demand instead of idle LAN device polling"
+      "reason": "Stops background LAN printer/device auto-install polling"
     },
     {
       "name": "DusmSvc",
       "display": "Data Usage",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "telemetry",
-      "reason": "Background network data-usage metering daemon"
+      "reason": "Stops trigger-started per-app packet byte-counting and continuous SRUDB.dat disk writes"
     },
     {
       "name": "TapiSrv",
@@ -911,10 +917,10 @@
     {
       "name": "upnphost",
       "display": "UPnP Device Host",
-      "target_startup": "Manual",
+      "target_startup": "Disabled",
       "stop_now": true,
       "category": "performance",
-      "reason": "Companion to SSDPSRV; start on demand"
+      "reason": "Companion to disabled SSDPSRV; eliminates UPnP trigger-starts"
     },
     {
       "name": "Wecsvc",
@@ -1043,6 +1049,30 @@
       "stop_now": true,
       "category": "security",
       "reason": "Companion RDP configuration host unused on standalone workstations"
+    },
+    {
+      "name": "W32Time",
+      "display": "Windows Time",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Eliminates idle resident svchost.exe (~10 MB); Windows Time Synchronization task starts it on demand for NTP sync"
+    },
+    {
+      "name": "iphlpsvc",
+      "display": "IP Helper",
+      "target_startup": "Manual",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Legacy IPv6 transition tunnels (Teredo/6to4/IP-HTTPS); starts on demand while native IPv4/IPv6/Tailscale stay 100% active"
+    },
+    {
+      "name": "CscService",
+      "display": "Offline Files",
+      "target_startup": "Disabled",
+      "stop_now": true,
+      "category": "performance",
+      "reason": "Enterprise SMB offline file caching unused on standalone workstations"
     }
   ],
   "scheduled_tasks_disable": [
@@ -1111,6 +1141,12 @@
     "\\Microsoft\\Windows\\Work Folders\\Work Folders Logon Synchronization",
     "\\Microsoft\\Windows\\Work Folders\\Work Folders Maintenance Work",
     "\\Microsoft\\Windows\\WwanSvc\\NotificationTask",
-    "\\Microsoft\\Windows\\WwanSvc\\OobeDiscovery"
+    "\\Microsoft\\Windows\\WwanSvc\\OobeDiscovery",
+    "\\Microsoft\\Windows\\Application Experience\\SdbinstMergeDbTask",
+    "\\Microsoft\\Windows\\PerfTrack\\BackgroundConfigSurveyor",
+    "\\Microsoft\\Windows\\Shell\\CreateObjectTask",
+    "\\Microsoft\\Windows\\Shell\\ThemesSyncedImageDownload",
+    "\\Microsoft\\Windows\\DeviceDirectoryClient\\RegisterDeviceAccountWithTransfer",
+    "\\Microsoft\\Windows\\DeviceDirectoryClient\\RegisterUserDevice"
   ]
 }

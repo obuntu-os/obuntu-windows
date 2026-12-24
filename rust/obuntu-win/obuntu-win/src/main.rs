@@ -305,7 +305,10 @@ fn main() {
             let winsxs = has_flag(&args, "--winsxs");
             let prune_drivers = has_flag(&args, "--prune-drivers");
             let no_hiberfil = has_flag(&args, "--no-hiberfil");
-            let no_caps = has_flag(&args, "--no-capabilities");
+            let fast = has_flag(&args, "--fast");
+            let no_caps = fast || has_flag(&args, "--no-capabilities");
+            #[allow(unused_variables)]
+            let no_features = fast || has_flag(&args, "--no-features");
             let no_autologgers = has_flag(&args, "--no-autologgers");
             let no_defender_tune = has_flag(&args, "--no-defender-tune");
             let cap_pagefile_mb = if has_flag(&args, "--cap-pagefile") {
@@ -321,6 +324,7 @@ fn main() {
             {
                 let opts = win_ops::SlimOptions {
                     remove_capabilities: !no_caps,
+                    remove_optional_features: !no_features,
                     prune_autologgers: !no_autologgers,
                     tune_defender_idle: !no_defender_tune,
                     prune_drivers,
