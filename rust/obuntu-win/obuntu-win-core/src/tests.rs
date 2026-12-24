@@ -847,3 +847,162 @@ fn phase2_clipboard_ring_notify_usb_and_security_summary_work() {
     sec.compute_overall_status();
     assert_eq!(sec.overall_status, "attention");
 }
+
+#[test]
+fn rebootless_patching_hotpatch_pfro_running_apps_and_ceplus_sla() {
+    use crate::updates::{
+        classify_pfro_entries, classify_running_app_strategy, evaluate_ceplus_sla,
+        match_running_processes_for_app, parse_winget_upgrade_table, HotpatchEligibility,
+        KernelBaselineState, LiveLayerStatus, LiveLayersSummary, PendingKb, RebootClassification,
+        RunningAppStrategy, UpdateStateSnapshot,
+    };
+
+    // 1. Honest Microsoft Hotpatch eligibility (Home/Pro vs Enterprise + VBS + Autopatch)
+    let home = HotpatchEligibility::evaluate("Windows 11 Home 26H2", Some(true), Some(true), false);
+    assert!(!home.eligible && !home.active);
+    let pro = HotpatchEligibility::evaluate("Windows 11 Pro 26H2", Some(true), Some(true), true);
+    assert!(!pro.eligible && !pro.active);
+    let ent_no_vbs =
+        HotpatchEligibility::evaluate("Windows 11 Enterprise 24H2", Some(false), Some(false), true);
+    assert!(!ent_no_vbs.eligible && !ent_no_vbs.active);
+    let ent_active =
+        HotpatchEligibility::evaluate("Windows 11 Enterprise 24H2", Some(true), Some(true), true);
+    assert!(ent_active.eligible && ent_active.active);
+
+    // 2. PFRO false-positive noise filtering
+    let (sys_pfro, noise_pfro) = classify_pfro_entries(&[
+        r"\??\C:\Users\Jordan\AppData\Local\Temp\zen_update.tmp".into(),
+        r"\??\C:\ProgramData\Microsoft\Windows Defender\Scans\tmp.bin".into(),
+        r"\??\C:\Windows\System32\drivers\tcpip.sys".into(),
+        r"\??\C:\Windows\WinSxS\Temp\PendingRenames\abc.dll".into(),
+    ]);
+    assert_eq!(sys_pfro.len(), 2);
+    assert_eq!(noise_pfro, 2);
+
+    // 3. Smart running-app detection & strategy selection
+    let procs = vec![
+        (1001u32, "Code.exe".to_string()),
+        (1002u32, "zen.exe".to_string()),
+        (1003u32, "Discord.exe".to_string()),
+        (1004u32, "WindowsTerminal.exe".to_string()),
+    ];
+    assert_eq!(
+        match_running_processes_for_app("Microsoft.VisualStudioCode", "VS Code", &procs),
+        vec![1001]
+    );
+    assert_eq!(
+        match_running_processes_for_app("Zen-Team.Zen-Browser", "Zen Browser", &procs),
+        vec![1002]
+    );
+    assert_eq!(
+        classify_running_app_strategy("Microsoft.VisualStudioCode", "VS Code", "winget", true),
+        RunningAppStrategy::SideBySideLive
+    );
+    assert_eq!(
+        classify_running_app_strategy("9N0DX20HK701", "Windows Terminal", "msstore", true),
+        RunningAppStrategy::MsixDeferInUse
+    );
+    assert_eq!(
+        classify_running_app_strategy("Discord.Discord", "Discord", "winget", true),
+        RunningAppStrategy::StageForExitOrRestart
+    );
+    assert_eq!(
+        classify_running_app_strategy("Discord.Discord", "Discord", "winget", false),
+        RunningAppStrategy::StandardSilent
+    );
+    assert_eq!(
+        classify_running_app_strategy("obuntu-os.flea", "Flea", "winget", true),
+        RunningAppStrategy::NtfsHotSwap
+    );
+
+    // 4. Winget upgrade table parser with running-app matching
+    let table = "\
+Name                         Id                           Version   Available Source
+------------------------------------------------------------------------------------
+Visual Studio Code           Microsoft.VisualStudioCode   1.95.0    1.96.2    winget
+Discord                      Discord.Discord              1.0.9170  1.0.9175  winget
+Windows Terminal             9N0DX20HK701                 1.21.0    1.22.0    msstore
+Git                          Git.Git                      2.47.0    2.47.1    winget
+4 upgrades available.
+";
+    let parsed = parse_winget_upgrade_table(table, &procs);
+    assert_eq!(parsed.len(), 4);
+    assert!(parsed[0].is_running);
+    assert_eq!(parsed[0].strategy, RunningAppStrategy::SideBySideLive);
+    assert!(parsed[1].is_running);
+    assert_eq!(parsed[1].strategy, RunningAppStrategy::StageForExitOrRestart);
+    assert!(parsed[2].is_running);
+    assert_eq!(parsed[2].strategy, RunningAppStrategy::MsixDeferInUse);
+    assert!(!parsed[3].is_running);
+    assert_eq!(parsed[3].strategy, RunningAppStrategy::StandardSilent);
+
+    // 5. CE+ 14-day SLA & Top Bar badge transitions
+    let kbs = vec![
+        PendingKb {
+            kb: "KB5051987".into(),
+            title: "2026-12 Cumulative Update".into(),
+            severity: "Critical".into(),
+            reboot_behavior: 1,
+            downloaded: true,
+            published_days_ago: Some(12),
+            ceplus_days_remaining: Some(2),
+        },
+        PendingKb {
+            kb: "KB2267602".into(),
+            title: "Defender Security Intelligence".into(),
+            severity: "Unspecified".into(),
+            reboot_behavior: 0,
+            downloaded: true,
+            published_days_ago: Some(0),
+            ceplus_days_remaining: Some(14),
+        },
+    ];
+    let sla = evaluate_ceplus_sla(&kbs);
+    assert!(sla.compliant);
+    assert_eq!(sla.worst_remaining_days, Some(2));
+
+    let empty_layer = |avail: usize| LiveLayerStatus {
+        status: "live_patched".into(),
+        summary: "ok".into(),
+        available: avail,
+        applied_live: 0,
+        staged_running: 0,
+    };
+    let mut snap = UpdateStateSnapshot {
+        checked_unix: 1000,
+        os_edition: "Windows 11 Home 26H2".into(),
+        hotpatch: home,
+        live_layers: LiveLayersSummary {
+            defender: empty_layer(0),
+            apps_winget: empty_layer(0),
+            msix_store: empty_layer(0),
+            obuntu_binaries: empty_layer(0),
+            wua_non_reboot: empty_layer(0),
+        },
+        pending_apps: Vec::new(),
+        staged_running_apps: Vec::new(),
+        kernel_baseline: KernelBaselineState {
+            reboot_required: false,
+            classification: RebootClassification::Clean,
+            reasons: Vec::new(),
+            pfro_noise_filtered: 2,
+            pfro_system_entries: Vec::new(),
+            staged_kbs: Vec::new(),
+            active_hours: Some((8, 23)),
+        },
+        ceplus_sla: sla,
+        zero_patch_detected: false,
+    };
+    assert_eq!(snap.topbar_badge(), None, "clean state must stay silent on Top Bar");
+
+    snap.live_layers.apps_winget.available = 3;
+    assert_eq!(snap.topbar_badge(), Some(("↑ 3 live".into(), "cyan")));
+
+    snap.kernel_baseline.reboot_required = true;
+    snap.kernel_baseline.staged_kbs = vec![kbs[0].clone()];
+    assert_eq!(snap.topbar_badge(), Some(("⟳ KB5051987 (2d)".into(), "red")));
+
+    // 6. WmCommand::HotReload IPC codec roundtrip
+    let line = encode_line(&WmCommand::HotReload).expect("encode hotreload");
+    assert_eq!(decode_line::<WmCommand>(&line).expect("decode"), WmCommand::HotReload);
+}

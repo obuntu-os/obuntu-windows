@@ -8,6 +8,8 @@ mod win_index;
 mod win_linux;
 #[cfg(windows)]
 mod win_ops;
+#[cfg(windows)]
+mod win_update;
 
 #[cfg(not(windows))]
 use obuntu_win_core::manifests::{
@@ -32,6 +34,7 @@ USAGE:
   obuntu-win print on|off|status [--dry-run]
   obuntu-win notify <title> [body] [--urgency normal|warn|critical]
   obuntu-win security-status [--json]
+  obuntu-win update|patch [--check|--apply|--live-only|--stage-only|--obuntu-only|--apply-staged|--restart-apps] [--active-hours START-END] [--dry-run] [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -488,6 +491,48 @@ fn main() {
             #[cfg(not(windows))]
             {
                 println!("[linux] security-status queries live Windows Defender/Firewall/UAC/Update status on Windows");
+            }
+        }
+        "update" | "patch" => {
+            let check_flag = has_flag(&args, "--check");
+            let apply_flag = has_flag(&args, "--apply");
+            let live_only = has_flag(&args, "--live-only");
+            let stage_only = has_flag(&args, "--stage-only");
+            let obuntu_only = has_flag(&args, "--obuntu-only");
+            let apply_staged = has_flag(&args, "--apply-staged");
+            let restart_apps = has_flag(&args, "--restart-apps");
+            let active_hours = flag_val(&args, "--active-hours").and_then(|v| {
+                let mut p = v.split('-');
+                let s = p.next()?.trim().parse::<u32>().ok()?;
+                let e = p.next()?.trim().parse::<u32>().ok()?;
+                Some((s % 24, e % 24))
+            });
+            let check_only = check_flag
+                || (!apply_flag && !live_only && !stage_only && !obuntu_only && !apply_staged);
+            #[cfg(windows)]
+            {
+                let opts = win_update::UpdateOptions {
+                    check_only,
+                    apply: apply_flag,
+                    live_only,
+                    stage_only,
+                    obuntu_only,
+                    apply_staged_apps: apply_staged,
+                    restart_running_apps: restart_apps,
+                    active_hours,
+                    dry_run,
+                    as_json,
+                };
+                if let Err(e) = win_update::run_update_cli(opts) {
+                    eprintln!("update error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux] obuntu-win update (check={check_only}, apply={apply_flag}, live_only={live_only}, stage_only={stage_only}, obuntu_only={obuntu_only}, restart_apps={restart_apps}, active_hours={active_hours:?}, dry_run={dry_run}) runs on Windows"
+                );
             }
         }
         "harden" => {

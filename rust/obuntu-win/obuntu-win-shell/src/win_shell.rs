@@ -28,6 +28,9 @@ use obuntu_win_core::subsystems::{
 use obuntu_win_core::theme::{
     default_state_root, hex_to_colorref, load_active_theme, on_color, Theme, ThemeCatalog,
 };
+use obuntu_win_core::updates::{
+    load_cached_update_state, UpdateStateSnapshot, EXIT_CODE_HOT_RELOAD, HOT_SWAP_EVENT_NAME,
+};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -74,8 +77,8 @@ use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetSystemTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, PROCESS_VM_READ,
+    CreateEventW, CreateMutexW, GetSystemTimes, OpenProcess, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -1045,6 +1048,7 @@ struct BarState {
     tailscale_up: bool,
     sec_alert: Option<String>,
     refresh_ticks: u32,
+    update_badge: Option<(String, &'static str)>,
     hover_x: i32,
     hover_y: i32,
     ws_hitboxes: Vec<(u8, RECT)>,
@@ -1054,6 +1058,7 @@ struct BarState {
     pilot_box: RECT,
     sec_box: RECT,
     ai_box: RECT,
+    update_box: RECT,
     perf_box: RECT,
     net_box: RECT,
     vol_box: RECT,
@@ -1078,6 +1083,7 @@ fn refresh_bar_state() {
     let clock = format_clock_with_cfg(&bar_cfg);
     let ai_control = load_control_state(&default_ai_dir());
     let mut should_poll_slow = false;
+    let update_badge = load_cached_update_state(&default_state_root()).and_then(|s| s.topbar_badge());
     if let Some(lock) = BAR_STATE.get() {
         if let Ok(mut st) = lock.lock() {
             st.refresh_ticks = st.refresh_ticks.wrapping_add(1);
@@ -1106,6 +1112,7 @@ fn refresh_bar_state() {
             st.ram_pct = pct;
             st.clock = clock;
             st.ai_control = ai_control;
+            st.update_badge = update_badge;
         }
     }
     if should_poll_slow {
@@ -1310,6 +1317,8 @@ unsafe extern "system" fn topbar_wnd_proc(
                         action = Some(92u8);
                     } else if point_in_rect(x, y, &st.ai_box) {
                         action = Some(93u8);
+                    } else if point_in_rect(x, y, &st.update_box) {
+                        action = Some(97u8);
                     } else if point_in_rect(x, y, &st.perf_box) {
                         action = Some(94u8);
                     } else if point_in_rect(x, y, &st.vol_box) {
@@ -1375,6 +1384,11 @@ unsafe extern "system" fn topbar_wnd_proc(
                 Some(93) => {
                     let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
                         .arg("--ai")
+                        .spawn();
+                }
+                Some(97) => {
+                    let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
+                        .arg("--updates")
                         .spawn();
                 }
                 Some(94) => {
@@ -1659,6 +1673,32 @@ unsafe extern "system" fn topbar_wnd_proc(
                     DrawTextW(hdc, aiw.as_ptr(), -1, &mut aid, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     rx -= 26;
 
+                    // 5b. Silent-until-needed Live-Patch / Staged Baseline Indicator (flush monochrome)
+                    if let Some((badge_txt, token)) = st.update_badge.clone() {
+                        let bw = ((badge_txt.chars().count() as i32) * 7 + 8).clamp(48, 160);
+                        if rx - bw >= (w / 2) + 100 {
+                            let urc = RECT { left: rx - bw, top: 0, right: rx, bottom: h - 1 };
+                            st.update_box = urc;
+                            let col = resolve_plugin_color(Some(token), &c);
+                            SelectObject(hdc, font_mono_b as _);
+                            SetTextColor(hdc, hex_to_colorref(col));
+                            let uw = to_wide(&badge_txt);
+                            let mut ud = urc;
+                            DrawTextW(
+                                hdc,
+                                uw.as_ptr(),
+                                -1,
+                                &mut ud,
+                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                            rx -= bw + 12;
+                        } else {
+                            st.update_box = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        }
+                    } else {
+                        st.update_box = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    }
+
                     // 6. Portable Plugins (flush monochrome text, ZERO pill boxes!)
                     st.plugin_hitboxes.clear();
                     let chips: Vec<PluginChip> = PLUGIN_CHIPS
@@ -1777,6 +1817,7 @@ pub fn run_topbar() -> Result<(), String> {
         tailscale_up: false,
         sec_alert: None,
         refresh_ticks: 0,
+        update_badge: load_cached_update_state(&default_state_root()).and_then(|s| s.topbar_badge()),
         hover_x: -1,
         hover_y: -1,
         ws_hitboxes: Vec::new(),
@@ -1786,6 +1827,7 @@ pub fn run_topbar() -> Result<(), String> {
         pilot_box: zero_rc,
         sec_box: zero_rc,
         ai_box: zero_rc,
+        update_box: zero_rc,
         perf_box: zero_rc,
         net_box: zero_rc,
         vol_box: zero_rc,
@@ -2092,6 +2134,28 @@ fn execute_palette_action(action: &PaletteAction) {
                         "-Command",
                         &format!("& '{}' audit", cli.display()),
                     ])
+                    .spawn();
+            }
+            "updates_center" => {
+                let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
+                    .arg("--updates")
+                    .spawn();
+            }
+            "live_patch_now" => {
+                let cli = sibling_exe("obuntu-win.exe");
+                let _ = Command::new("powershell.exe")
+                    .args([
+                        "-NoExit",
+                        "-Command",
+                        &format!("& '{}' update --live-only", cli.display()),
+                    ])
+                    .spawn();
+            }
+            "hotswap_obuntu" => {
+                let cli = sibling_exe("obuntu-win.exe");
+                let _ = Command::new(cli)
+                    .args(["update", "--obuntu-only"])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
             "cycle_layout" => {
@@ -2448,11 +2512,25 @@ pub fn run_supervisor() -> Result<(), String> {
 
     let wm_exe = sibling_exe("obuntu-win-wm.exe");
     let shell_exe = std::env::current_exe().unwrap_or_else(|_| sibling_exe("obuntu-win-shell.exe"));
+    if let Some(bin_dir) = shell_exe.parent() {
+        if let Ok(rd) = std::fs::read_dir(bin_dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.contains(".old.") || n.contains(".new.") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
 
     if !wm_exe.is_file() {
         let _ = Command::new("explorer.exe").spawn();
         return Err(format!("{} missing; fell back to explorer.exe", wm_exe.display()));
     }
+
+    // Named event signaled when `obuntu-win update --obuntu-only` hot-swaps `obuntu-win-shell.exe`
+    let hotswap_ev_w = to_wide(HOT_SWAP_EVENT_NAME);
+    let hotswap_ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, hotswap_ev_w.as_ptr()) };
 
     // Start the local notification pipe listener (replaces WpnService / Action Center)
     spawn_notify_pipe_server();
@@ -2474,6 +2552,31 @@ pub fn run_supervisor() -> Result<(), String> {
         };
 
         let exit_status = loop {
+            // Check for zero-drop shell binary hot-swap signal -> recycle bar/dock/wallpaper cleanly
+            if !hotswap_ev.is_null() && unsafe { WaitForSingleObject(hotswap_ev, 0) } == 0 {
+                if let Some(mut wp) = wp_child.take() {
+                    let _ = wp.kill();
+                }
+                if let Some(mut bar) = bar_child.take() {
+                    let _ = bar.kill();
+                }
+                if let Some(mut dock) = dock_child.take() {
+                    let _ = dock.kill();
+                }
+                let latest_shell = sibling_exe("obuntu-win-shell.exe");
+                wp_child = Command::new(&latest_shell).arg("--wallpaper").spawn().ok();
+                bar_child = Command::new(&latest_shell).spawn().ok();
+                dock_child = Command::new(&latest_shell).arg("--dock").spawn().ok();
+                if let Some(bin_dir) = latest_shell.parent() {
+                    if let Ok(rd) = std::fs::read_dir(bin_dir) {
+                        for e in rd.flatten() {
+                            if e.file_name().to_string_lossy().contains(".old.") {
+                                let _ = std::fs::remove_file(e.path());
+                            }
+                        }
+                    }
+                }
+            }
             // Keep Wallpaper, Top Bar & Bottom Dock alive even if one is accidentally closed
             if let Some(ref mut w) = wp_child {
                 if matches!(w.try_wait(), Ok(Some(_))) {
@@ -2504,6 +2607,20 @@ pub fn run_supervisor() -> Result<(), String> {
             }
         };
 
+        // Code 43 = intentional atomic binary hot-reload (`WmCommand::HotReload`):
+        // skip crash accounting & explorer.exe fallback, reap stale .old.*, respawn immediately!
+        if matches!(&exit_status, Ok(s) if s.code() == Some(EXIT_CODE_HOT_RELOAD)) {
+            if let Some(bin_dir) = wm_exe.parent() {
+                if let Ok(rd) = std::fs::read_dir(bin_dir) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().contains(".old.") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // Code 42 = another WM instance already holds Local\ObuntuWinWmSingleton; keep bar/dock alive!
         if matches!(&exit_status, Ok(s) if s.code() == Some(42)) {
             std::thread::sleep(Duration::from_secs(2));
@@ -4433,13 +4550,24 @@ unsafe extern "system" fn power_wnd_proc(
                 let hw = to_wide("Obuntu Session & Power  (1–5, R, Esc)");
                 DrawTextW(hdc, hw.as_ptr(), -1, &mut hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+                let baseline_pending = load_cached_update_state(&default_state_root())
+                    .map(|s| s.kernel_baseline.reboot_required)
+                    .unwrap_or(false);
                 let rows = [
-                    "[1]  Lock Workstation",
-                    "[2]  Sleep / Suspend",
-                    "[3]  Sign Out",
-                    "[4]  Restart Windows",
-                    "[5]  Shut Down",
-                    "[R]  Restore Windows Explorer Shell (Instant Fallback)",
+                    "[1]  Lock Workstation".to_string(),
+                    "[2]  Sleep / Suspend".to_string(),
+                    "[3]  Sign Out".to_string(),
+                    if baseline_pending {
+                        "[4]  Commit Staged Updates & Restart".to_string()
+                    } else {
+                        "[4]  Restart Windows".to_string()
+                    },
+                    if baseline_pending {
+                        "[5]  Commit Staged Updates & Shut Down".to_string()
+                    } else {
+                        "[5]  Shut Down".to_string()
+                    },
+                    "[R]  Restore Windows Explorer Shell (Instant Fallback)".to_string(),
                 ];
                 SelectObject(hdc, f_row as _);
                 let mut y = 50;
@@ -4450,6 +4578,8 @@ unsafe extern "system" fn power_wnd_proc(
                         hdc,
                         if i == 5 {
                             hex_to_colorref(&c.green)
+                        } else if baseline_pending && (i == 3 || i == 4) {
+                            hex_to_colorref(&c.yellow)
                         } else {
                             hex_to_colorref(&c.fg)
                         },
@@ -4696,6 +4826,238 @@ pub fn run_ai_overlay() -> Result<(), String> {
     }));
     refresh_ai_panel();
     run_centered_popup("ObuntuAiPanelClass", "Obuntu AI Control", 560, 424, ai_panel_wnd_proc, &theme)
+}
+
+// ============================================================================
+// 11b. Native Security & Live-Patch Center (--updates / --security, Alt+Shift+U)
+//      Consumes the exact same `%LOCALAPPDATA%\Obuntu\current\update-state.json`
+//      contract that a Quickshell `.qml` widget can read directly.
+// ============================================================================
+
+struct UpdatesPanelState {
+    theme: Theme,
+    snap: Option<UpdateStateSnapshot>,
+    status_line: String,
+}
+
+static UPDATES_PANEL_STATE: OnceLock<Mutex<UpdatesPanelState>> = OnceLock::new();
+
+unsafe extern "system" fn updates_panel_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_KILLFOCUS => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as u32;
+            if vk == 0x1B {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            let cli = sibling_exe("obuntu-win.exe");
+            if let Some(lock) = UPDATES_PANEL_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    match vk {
+                        0x4C => {
+                            // L: Apply all zero-reboot live layers (Defender, winget, MSIX, Obuntu, WUA live)
+                            let _ = Command::new(&cli)
+                                .args(["update", "--live-only"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            st.status_line = "Applying all zero-reboot live layers in background...".into();
+                        }
+                        0x41 => {
+                            // A: Live-patch + gracefully cycle locked running apps & relaunch them
+                            let _ = Command::new(&cli)
+                                .args(["update", "--live-only", "--restart-apps"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            st.status_line = "Live-patching + gracefully cycling locked running apps...".into();
+                        }
+                        0x53 => {
+                            // S: Silently hot-stage Windows Updates on disk (0 reboots)
+                            let _ = Command::new(&cli)
+                                .args(["update", "--stage-only"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            st.status_line = "Hot-staging Windows Updates silently on disk...".into();
+                        }
+                        0x4F => {
+                            // O: Atomic NTFS hot-swap of Obuntu & Flea binaries
+                            let _ = Command::new(&cli)
+                                .args(["update", "--obuntu-only"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            st.status_line = "Running atomic NTFS hot-swap for Obuntu & Flea binaries...".into();
+                        }
+                        0x43 => {
+                            // C: Re-check all layers
+                            let _ = Command::new(&cli)
+                                .args(["update", "--check"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                            st.snap = load_cached_update_state(&default_state_root());
+                            st.status_line = "Refreshing live-patch & CE+ SLA status...".into();
+                        }
+                        0x52 => {
+                            // R: Commit staged kernel baseline & restart
+                            let _ = Command::new("shutdown.exe").args(["/r", "/t", "0"]).spawn();
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        0x55 => {
+                            // U: Commit staged kernel baseline & shut down
+                            let _ = Command::new("shutdown.exe").args(["/s", "/t", "0"]).spawn();
+                            DestroyWindow(hwnd);
+                            return 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT { left: 0, top: 0, right: 580, bottom: 450 };
+            GetClientRect(hwnd, &mut rc);
+            if let Some(lock) = UPDATES_PANEL_STATE.get() {
+                if let Ok(st) = lock.lock() {
+                    let c = &st.theme.colors;
+                    let bg = CreateSolidBrush(hex_to_colorref(&c.bg));
+                    let surf = CreateSolidBrush(hex_to_colorref(&c.surface));
+                    FillRect(hdc, &rc, bg);
+                    SetBkMode(hdc, TRANSPARENT as i32);
+
+                    let f_hdr = make_font(15, true);
+                    let f_row = make_font(12, false);
+                    let f_sub = make_font(11, false);
+
+                    SelectObject(hdc, f_hdr as _);
+                    SetTextColor(hdc, hex_to_colorref(&c.accent2));
+                    let mut hrc = RECT { left: 16, top: 12, right: rc.right - 16, bottom: 38 };
+                    let hw = to_wide("Obuntu Security & Live-Patch Center  (Alt+Shift+U)");
+                    DrawTextW(hdc, hw.as_ptr(), -1, &mut hrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    let lines: Vec<(String, &str)> = if let Some(ref s) = st.snap {
+                        let kb_line = if s.kernel_baseline.reboot_required {
+                            let first_kb = s
+                                .kernel_baseline
+                                .staged_kbs
+                                .first()
+                                .map(|k| format!("{} [{}]", k.kb, k.severity))
+                                .unwrap_or_else(|| s.kernel_baseline.reasons.join(", "));
+                            format!("Kernel Baseline:  STAGED ({first_kb}) — commits on next shutdown")
+                        } else {
+                            format!(
+                                "Kernel Baseline:  CLEAN (filtered {} benign PFRO temp entries)",
+                                s.kernel_baseline.pfro_noise_filtered
+                            )
+                        };
+                        let hp_line = format!(
+                            "MS Hotpatch:      {} ({})",
+                            if s.hotpatch.active { "ACTIVE" } else { "Checkpoint LCU" },
+                            if s.hotpatch.vbs_running == Some(true) { "VBS ON" } else { "VBS check" }
+                        );
+                        let sla_line = format!(
+                            "CE+ 14-Day SLA:   {} (worst remaining: {:?}d)",
+                            if s.ceplus_sla.compliant { "COMPLIANT" } else { "OVERDUE" },
+                            s.ceplus_sla.worst_remaining_days
+                        );
+                        vec![
+                            (format!("Defender Live:    {}", s.live_layers.defender.summary), &c.green),
+                            (format!("Apps (winget):    {}", s.live_layers.apps_winget.summary), &c.fg),
+                            (format!("Store / MSIX:     {}", s.live_layers.msix_store.summary), &c.fg),
+                            (format!("Obuntu / Flea:    {}", s.live_layers.obuntu_binaries.summary), &c.cyan),
+                            (format!("WUA Zero-Reboot:  {}", s.live_layers.wua_non_reboot.summary), &c.fg),
+                            (hp_line, &c.muted),
+                            (kb_line, if s.kernel_baseline.reboot_required { &c.yellow } else { &c.green }),
+                            (sla_line, if s.ceplus_sla.compliant { &c.green } else { &c.red }),
+                            ("[L] Live-Patch All (0 Reboots)   [A] Live-Patch + Cycle Running Apps".into(), &c.accent2),
+                            ("[S] Stage Win Updates   [O] Hot-Swap Obuntu   [C] Re-Check   [R/U] Commit".into(), &c.muted),
+                        ]
+                    } else {
+                        vec![
+                            ("No cached update snapshot yet — press [C] to scan all 6 live layers.".into(), &c.fg),
+                            ("[L] Live-Patch All Now (0 Reboots: Defender, winget, MSIX, Obuntu, WUA)".into(), &c.cyan),
+                            ("[A] Live-Patch + Gracefully Cycle Locked Running Apps & Relaunch".into(), &c.fg),
+                            ("[S] Hot-Stage Windows Updates Silently on Disk (0 Reboots)".into(), &c.fg),
+                            ("[O] Atomic NTFS Hot-Swap Obuntu & Flea Binaries (No Explorer Flash)".into(), &c.fg),
+                            ("[R] Commit Staged Kernel Baseline & Restart   [U] Commit & Shut Down".into(), &c.yellow),
+                        ]
+                    };
+
+                    SelectObject(hdc, f_row as _);
+                    let mut y = 46;
+                    for (label, col_hex) in lines {
+                        let row = RECT { left: 14, top: y, right: rc.right - 14, bottom: y + 31 };
+                        FillRect(hdc, &row, surf);
+                        SetTextColor(hdc, hex_to_colorref(col_hex));
+                        let mut trc = RECT {
+                            left: row.left + 10,
+                            top: row.top,
+                            right: row.right - 10,
+                            bottom: row.bottom,
+                        };
+                        let lw = to_wide(&label);
+                        DrawTextW(
+                            hdc,
+                            lw.as_ptr(),
+                            -1,
+                            &mut trc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        y += 35;
+                    }
+
+                    SelectObject(hdc, f_sub as _);
+                    SetTextColor(hdc, hex_to_colorref(&c.cyan));
+                    let mut src = RECT { left: 16, top: rc.bottom - 28, right: rc.right - 16, bottom: rc.bottom - 6 };
+                    let sw = to_wide(&st.status_line);
+                    DrawTextW(hdc, sw.as_ptr(), -1, &mut src, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    DeleteObject(f_hdr as _);
+                    DeleteObject(f_row as _);
+                    DeleteObject(f_sub as _);
+                    DeleteObject(bg as _);
+                    DeleteObject(surf as _);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run_updates_overlay() -> Result<(), String> {
+    let cur_dir = default_state_root().join("current");
+    let theme = load_active_theme(Some(&cur_dir));
+    let snap = load_cached_update_state(&default_state_root());
+    let _ = UPDATES_PANEL_STATE.set(Mutex::new(UpdatesPanelState {
+        theme: theme.clone(),
+        snap,
+        status_line: "Press L/A/S/O/C/R/U or Esc to close".into(),
+    }));
+    run_centered_popup(
+        "ObuntuUpdatesPanelClass",
+        "Obuntu Security & Live-Patch Center",
+        580,
+        450,
+        updates_panel_wnd_proc,
+        &theme,
+    )
 }
 
 // ============================================================================

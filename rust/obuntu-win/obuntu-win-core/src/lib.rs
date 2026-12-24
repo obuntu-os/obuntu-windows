@@ -22,6 +22,7 @@ pub mod replacements;
 pub mod simd_ops;
 pub mod subsystems;
 pub mod theme;
+pub mod updates;
 pub mod wm_config;
 
 #[cfg(test)]

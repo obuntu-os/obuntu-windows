@@ -82,6 +82,7 @@ const HK_PRINT_FULL: i32 = 48;
 const HK_PRINT_WINDOW: i32 = 49;
 const HK_MINIMIZE: i32 = 50;
 const HK_RESTORE_MIN: i32 = 51;
+const HK_UPDATES: i32 = 52;
 const HK_NOTES: i32 = 40;
 const HK_CHEATSHEET: i32 = 41;
 const HK_POWER: i32 = 42;
@@ -795,6 +796,10 @@ fn handle_hotkey(hotkey_id: i32) {
             launch_shell_overlay("--ai");
             return;
         }
+        HK_UPDATES => {
+            launch_shell_overlay("--updates");
+            return;
+        }
         HK_AI_STOP => {
             let exe = sibling_exe("obuntu-win.exe");
             if exe.is_file() {
@@ -1158,6 +1163,35 @@ fn drain_pending_ipc_cmds() {
                     }
                 }
             }
+            WmCommand::HotReload => {
+                if let Some(lock) = STATE.get() {
+                    if let Ok(rt) = lock.lock() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let snap = obuntu_win_core::updates::WmHotReloadSnapshot {
+                            saved_unix: ts,
+                            active_workspace: rt.manager.active_workspace,
+                            workspaces: rt.manager.workspaces.clone(),
+                            floating: rt.manager.floating.iter().copied().collect(),
+                            minimized: rt.minimized_ids.clone(),
+                            focused: rt.manager.focused,
+                        };
+                        let cur_dir = default_state_root().join("current");
+                        let _ = std::fs::create_dir_all(&cur_dir);
+                        if let Ok(j) = serde_json::to_string(&snap) {
+                            let _ = std::fs::write(
+                                cur_dir.join(obuntu_win_core::updates::WM_HOTRELOAD_FILENAME),
+                                j,
+                            );
+                        }
+                    }
+                }
+                // Exit with EXIT_CODE_HOT_RELOAD (43) WITHOUT uncloaking windows so
+                // run_supervisor() immediately respawns the swapped binary with zero flicker!
+                std::process::exit(obuntu_win_core::updates::EXIT_CODE_HOT_RELOAD);
+            }
             WmCommand::Exit => {
                 should_exit = true;
             }
@@ -1211,6 +1245,7 @@ fn register_hotkeys(hwnd: HWND) {
         (HK_POWER, alt_shift, b'E' as u32),
         (HK_BROWSER, alt, b'B' as u32),
         (HK_AI_PANEL, alt_shift, b'A' as u32),
+        (HK_UPDATES, alt_shift, b'U' as u32),
         (HK_AI_STOP, alt_shift, 0x1B), // Alt+Shift+Escape = instant human takeover
         (HK_BORDERLESS, alt_shift, b'B' as u32),
         (HK_FOCUS_L, alt, b'H' as u32),
@@ -1311,6 +1346,50 @@ pub fn run() -> Result<(), String> {
 
     // Enumerate currently open top-level windows & apply initial tiling
     unsafe { EnumWindows(Some(enum_windows_cb), 0) };
+
+    // Restore saved workspaces if we were just spawned by an atomic binary hot-reload!
+    let hotreload_path = default_state_root()
+        .join("current")
+        .join(obuntu_win_core::updates::WM_HOTRELOAD_FILENAME);
+    if let Ok(raw) = std::fs::read_to_string(&hotreload_path) {
+        let _ = std::fs::remove_file(&hotreload_path);
+        if let Ok(snap) = serde_json::from_str::<obuntu_win_core::updates::WmHotReloadSnapshot>(&raw) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now.saturating_sub(snap.saved_unix) <= 20 {
+                if let Some(lock) = STATE.get() {
+                    if let Ok(mut rt) = lock.lock() {
+                        rt.manager.active_workspace = snap.active_workspace;
+                        for (ws, ids) in snap.workspaces {
+                            for id in ids {
+                                if unsafe { IsWindow(id_to_hwnd(id)) != 0 } {
+                                    rt.manager.move_window_to_workspace(id, ws);
+                                }
+                            }
+                        }
+                        for id in snap.floating {
+                            if unsafe { IsWindow(id_to_hwnd(id)) != 0 } {
+                                rt.manager.floating.insert(id);
+                            }
+                        }
+                        rt.minimized_ids = snap
+                            .minimized
+                            .into_iter()
+                            .filter(|&id| unsafe { IsWindow(id_to_hwnd(id)) != 0 })
+                            .collect();
+                        if let Some(f) = snap.focused {
+                            if unsafe { IsWindow(id_to_hwnd(f)) != 0 } {
+                                rt.manager.focused = Some(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     apply_layout();
 
     // Hook window lifecycle and foreground changes
@@ -1368,7 +1447,7 @@ pub fn run() -> Result<(), String> {
             HK_LAYOUT, HK_DESKTOP, HK_RELOAD, HK_EXIT, HK_FOCUS_L, HK_FOCUS_R, HK_FOCUS_U,
             HK_FOCUS_D, HK_FOCUS_AL, HK_FOCUS_AR, HK_FOCUS_AU, HK_FOCUS_AD, HK_SWAP_L, HK_SWAP_R,
             HK_SWAP_U, HK_SWAP_D, HK_CAPTURE, HK_PRINT_REGION, HK_PRINT_FULL, HK_PRINT_WINDOW,
-            HK_MINIMIZE, HK_RESTORE_MIN,
+            HK_MINIMIZE, HK_RESTORE_MIN, HK_UPDATES,
         ] {
             UnregisterHotKey(msg_hwnd, id);
         }
