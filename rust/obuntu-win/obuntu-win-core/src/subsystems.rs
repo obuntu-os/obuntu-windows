@@ -264,4 +264,249 @@ impl SecurityCenterSummary {
             "secure".into()
         };
     }
+
+    /// Renders the exact JSON schema consumed by Obuntu Linux's real `overlays/SecurityCenter.qml`
+    /// (`obuntu-security center --json`).
+    pub fn to_qml_center_json(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let make_finding = |id: &str,
+                            ok: bool,
+                            title: &str,
+                            ok_text: &str,
+                            bad_text: &str,
+                            why: &str,
+                            detail: &str,
+                            fix_id: Option<&str>,
+                            fix_label: &str,
+                            fix_change: &str,
+                            fix_cmd: &str| {
+            let fix = if !ok {
+                fix_id.map(|fid| {
+                    json!({
+                        "id": fid,
+                        "label": fix_label,
+                        "changes": [fix_change],
+                        "commands": [fix_cmd]
+                    })
+                })
+            } else {
+                None
+            };
+            json!({
+                "id": id,
+                "state": if ok { "ok" } else { "action" },
+                "title": title,
+                "text": if ok { ok_text } else { bad_text },
+                "why": why,
+                "detail": detail,
+                "manual": "",
+                "fix": fix
+            })
+        };
+
+        let f_updates = vec![
+            make_finding(
+                "windows_update",
+                self.windows_update_ok,
+                "Windows Update service",
+                "Windows Update is intact and ready to fetch security patches.",
+                "Windows Update needs attention so security patches keep arriving.",
+                "Obuntu for Windows never disables wuauserv so zero-day patches stay intact.",
+                "wuauserv",
+                Some("harden"),
+                "Restore Windows security defaults",
+                "Ensure Windows Update service startup is intact",
+                "obuntu-win harden",
+            ),
+            make_finding(
+                "update_reboot",
+                !self.update_reboot_pending,
+                "Pending security update restart",
+                "No pending Windows Update reboot detected.",
+                &format!("Restart to finish installing updates ({}).", self.update_reboot_reason),
+                "Some kernel and servicing-stack updates only take effect after a restart.",
+                &self.update_reboot_reason,
+                None,
+                "",
+                "",
+                "",
+            ),
+        ];
+
+        let f_defender = vec![make_finding(
+            "defender",
+            self.defender_service_ok,
+            "Microsoft Defender real-time protection",
+            "WinDefend is intact and tuned for low background CPU.",
+            "Microsoft Defender service needs attention.",
+            "Real-time antivirus protection is a hard Cyber Essentials Plus invariant.",
+            "WinDefend",
+            Some("harden"),
+            "Ensure Defender protection is active",
+            "Verify Microsoft Defender service state",
+            "obuntu-win harden",
+        )];
+
+        let f_firewall = vec![make_finding(
+            "firewall",
+            self.firewall_service_ok,
+            "Windows Defender Firewall",
+            "Firewall (mpssvc) is Automatic and blocking unsolicited inbound traffic.",
+            "Windows Firewall service needs attention.",
+            "Inbound network filtering prevents lateral movement and exposed local ports.",
+            "mpssvc",
+            Some("harden"),
+            "Enable Windows Firewall",
+            "Verify Windows Defender Firewall profiles are active",
+            "obuntu-win harden",
+        )];
+
+        let f_privacy = vec![
+            make_finding(
+                "telemetry",
+                self.telemetry_minimised,
+                "Zero-telemetry policy",
+                "AllowTelemetry=0 is enforced; diagnostic upload bloat is disabled.",
+                "Windows diagnostic telemetry policy is not yet set to 0.",
+                "Enforces minimal telemetry and removes consumer ad/cloud-content policies.",
+                "AllowTelemetry",
+                Some("telemetry"),
+                "Enforce zero-telemetry policy",
+                "Set AllowTelemetry=0 and apply Obuntu privacy policies",
+                "obuntu-win privacy",
+            ),
+            make_finding(
+                "recall",
+                self.recall_disabled,
+                "Windows Recall & built-in AI removed",
+                "Windows Recall, Copilot, and ClickToDo policies are stripped.",
+                "Windows Recall or built-in Microsoft AI policies are still active.",
+                "Prevents background screen-capture indexing and cloud AI telemetry.",
+                "DisableAIDataAnalysis",
+                Some("recall"),
+                "Purge Windows built-in AI",
+                "Strip Windows Recall, Copilot, and ClickToDo policies",
+                "obuntu-win ai purge-windows-ai",
+            ),
+            make_finding(
+                "explorer_free",
+                self.explorer_free,
+                "Explorer-Free Obuntu shell",
+                "explorer.exe is not running (0 MB RAM); Obuntu native shell is active.",
+                "explorer.exe is still running alongside Obuntu.",
+                "Running Obuntu without explorer.exe reclaims ~220-1200 MB of idle desktop RAM.",
+                "explorer.exe",
+                Some("explorer_free"),
+                "Switch to Explorer-Free mode",
+                "Terminate explorer.exe waste and activate Obuntu shell",
+                "obuntu-win shell replace --kill-waste",
+            ),
+        ];
+
+        let sb_ok = self.secure_boot_enabled != Some(false);
+        let f_integrity = vec![
+            make_finding(
+                "uac",
+                self.uac_enabled,
+                "User Account Control (UAC)",
+                "EnableLUA=1 is active; administrative elevation remains gated.",
+                "UAC (EnableLUA) is disabled.",
+                "UAC blocks unprivileged apps from silently modifying system files.",
+                "EnableLUA",
+                Some("harden"),
+                "Enable UAC",
+                "Restore EnableLUA=1",
+                "obuntu-win harden",
+            ),
+            make_finding(
+                "secure_boot",
+                sb_ok,
+                "UEFI Secure Boot",
+                "Secure Boot firmware verification is healthy.",
+                "UEFI Secure Boot is turned off in firmware.",
+                "Verifies bootloader and kernel signatures before Windows starts.",
+                "UEFISecureBootEnabled",
+                None,
+                "",
+                "",
+                "",
+            ),
+        ];
+
+        let make_area = |id: &str, icon: &str, title: &str, findings: Vec<serde_json::Value>| {
+            let n_act = findings.iter().filter(|f| f["state"] == "action").count();
+            let state = if n_act > 0 { "action" } else { "ok" };
+            let summary = if n_act == 0 {
+                "All good".to_string()
+            } else if n_act == 1 {
+                "1 thing needs you".to_string()
+            } else {
+                format!("{n_act} things need you")
+            };
+            json!({
+                "id": id,
+                "icon": icon,
+                "title": title,
+                "summary": summary,
+                "state": state,
+                "findings": findings
+            })
+        };
+
+        let areas = vec![
+            make_area("updates", "󰚰", "Updates & Patches", f_updates),
+            make_area("defender", "󰒃", "Defender & Malware", f_defender),
+            make_area("firewall", "󰞀", "Firewall & Network", f_firewall),
+            make_area("privacy", "󰗹", "Privacy & AI", f_privacy),
+            make_area("integrity", "󰌾", "System Integrity", f_integrity),
+        ];
+
+        let total_actions: usize = areas
+            .iter()
+            .map(|a| {
+                a["findings"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter(|f| f["state"] == "action").count())
+                    .unwrap_or(0)
+            })
+            .sum();
+
+        let (headline, subline) = if total_actions == 0 {
+            (
+                "Everything looks good".to_string(),
+                "Defender, Firewall, Windows Update, UAC, and zero-telemetry policies are all healthy."
+                    .to_string(),
+            )
+        } else if self.update_reboot_pending && total_actions == 1 {
+            (
+                "Restart to finish updates".to_string(),
+                "Security controls are healthy. Restart when ready to finish pending Windows updates."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!(
+                    "{total_actions} {} needs your attention",
+                    if total_actions == 1 { "thing" } else { "things" }
+                ),
+                "Review each item below — fixes apply safely without weakening Windows security."
+                    .to_string(),
+            )
+        };
+
+        json!({
+            "headline": headline,
+            "subline": subline,
+            "background": {
+                "updates_auto": self.windows_update_ok,
+                "next_run_text": "automatic"
+            },
+            "reboot": {
+                "required": self.update_reboot_pending,
+                "packages": if self.update_reboot_pending { vec![self.update_reboot_reason.clone()] } else { Vec::<String>::new() }
+            },
+            "areas": areas
+        })
+    }
 }

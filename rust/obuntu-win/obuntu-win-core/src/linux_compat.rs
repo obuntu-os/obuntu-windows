@@ -296,4 +296,8 @@ pub const NATIVE_LINUX_SHIMS: &[(&str, &str)] = &[
     ("obuntu-capture", "obuntu-capture"),
     ("flea", "flea"),
     ("obuntu-notes", "obuntu-notes"),
+    ("obuntu-security", "obuntu-security"),
+    ("quickshell", "quickshell"),
+    ("qs", "qs"),
+    ("hyprctl", "hyprctl"),
 ];

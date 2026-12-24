@@ -815,6 +815,102 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             let _ = c.spawn();
             Ok(())
         }
+        "obuntu-security" => {
+            let sub = args.first().map(String::as_str).unwrap_or("center");
+            match sub {
+                "center" => {
+                    if args.get(1).map(String::as_str) == Some("open") {
+                        let qs = bin_dir.join("quickshell.exe");
+                        let qml = default_state_root().join("quickshell").join("security-center.qml");
+                        if qs.is_file() && qml.is_file() {
+                            let area = args.get(2).map(String::as_str).unwrap_or("overview");
+                            let _ = Command::new(&qs)
+                                .env("OBUNTU_SECURITY_AREA", area)
+                                .env("OBUNTU_SECURITY_QUIT_ON_CLOSE", "1")
+                                .args(["-p", &qml.display().to_string()])
+                                .spawn();
+                        } else {
+                            let _ = Command::new(bin_dir.join("obuntu-win-shell.exe"))
+                                .arg("--security")
+                                .spawn();
+                        }
+                    } else {
+                        let sec = crate::win_ops::collect_security_summary();
+                        println!("{}", serde_json::to_string(&sec.to_qml_center_json()).unwrap_or_default());
+                    }
+                    Ok(())
+                }
+                "fix-all" => {
+                    let only: Vec<&str> = args
+                        .windows(2)
+                        .filter(|w| w[0] == "--only")
+                        .map(|w| w[1].as_str())
+                        .collect();
+                    let run_all = only.is_empty();
+                    if run_all || only.contains(&"telemetry") {
+                        let _ = crate::win_ops::run_privacy_and_hardening(true, false);
+                    }
+                    if run_all || only.contains(&"recall") {
+                        let _ = ai_cli(&["ai".into(), "purge-windows-ai".into()], false, false);
+                    }
+                    if run_all || only.contains(&"harden") {
+                        let _ = crate::win_ops::run_privacy_and_hardening(false, false);
+                    }
+                    if run_all || only.contains(&"explorer_free") {
+                        let _ = crate::win_ops::kill_ram_waste_processes(false);
+                    }
+                    println!("[obuntu-security] Fix complete.");
+                    Ok(())
+                }
+                _ => {
+                    let sec = crate::win_ops::collect_security_summary();
+                    println!("{}", serde_json::to_string_pretty(&sec.to_qml_center_json()).unwrap_or_default());
+                    Ok(())
+                }
+            }
+        }
+        "quickshell" | "qs" => {
+            let exe = bin_dir.join("quickshell.exe");
+            let status = Command::new(&exe)
+                .args(args)
+                .status()
+                .map_err(|e| format!("quickshell: {e}"))?;
+            if !status.success() {
+                return Err(format!("quickshell exited with {}", status.code().unwrap_or(1)));
+            }
+            Ok(())
+        }
+        "hyprctl" => {
+            let sub = args.first().map(String::as_str).unwrap_or("activeworkspace");
+            match sub {
+                "dispatch" => {
+                    let d = args.get(1).map(String::as_str).unwrap_or("");
+                    let arg = args.get(2).map(String::as_str).unwrap_or("");
+                    match d {
+                        "workspace" => {
+                            if let Ok(ws) = arg.parse::<u8>() {
+                                let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::FocusWorkspace { workspace: ws });
+                            }
+                        }
+                        "togglefloating" => {
+                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::CycleLayout);
+                        }
+                        "exec" => {
+                            if !arg.is_empty() {
+                                let _ = smart_open(arg);
+                            }
+                        }
+                        _ => {}
+                    }
+                    println!("ok");
+                }
+                _ => {
+                    let resp = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::GetState);
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
+                }
+            }
+            Ok(())
+        }
         // POSIX coreutils delegated to native Git/MSYS2 usr/bin (zero VM!) or PowerShell fallback
         "ls" | "ll" | "la" | "cat" | "head" | "tail" | "grep" | "find" => {
             let (exe_name, extra): (&str, Vec<&str>) = match cmd {
