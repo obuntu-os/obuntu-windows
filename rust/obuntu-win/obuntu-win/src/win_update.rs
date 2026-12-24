@@ -896,9 +896,67 @@ fn winget_stage_root() -> PathBuf {
     default_state_root().join("cache").join("winget-stage")
 }
 
+/// Resolves `winget.exe` reliably even when `%LOCALAPPDATA%\Microsoft\WindowsApps` is absent
+/// from `PATH` (common in Task Scheduler / non-interactive background shells).
+fn find_winget_exe() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let cand = PathBuf::from(&local)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("winget.exe");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(r"C:\Program Files\WindowsApps") {
+        let mut matches: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("microsoft.desktopappinstaller_") && name.contains("_x64__") {
+                    let exe = e.path().join("winget.exe");
+                    if exe.is_file() {
+                        return Some(exe);
+                    }
+                }
+                None
+            })
+            .collect();
+        matches.sort();
+        if let Some(latest) = matches.pop() {
+            return latest;
+        }
+    }
+    PathBuf::from("winget.exe")
+}
+
+/// Runs `winget upgrade --id <id> ...` with mandatory `--norestart` overrides so installers
+/// like Visual Studio 2022 Community / BuildTools can never initiate a surprise Windows reboot.
+fn run_winget_upgrade_norestart(pkg_id: &str, source_msstore: bool) -> bool {
+    let mut cmd = Command::new(find_winget_exe());
+    cmd.args(["upgrade", "--id", pkg_id, "-e"]);
+    if source_msstore {
+        cmd.args(["--source", "msstore"]);
+    }
+    cmd.args([
+        "--silent",
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]);
+    let extra = obuntu_win_core::updates::winget_norestart_args(pkg_id);
+    if !extra.is_empty() {
+        cmd.args(extra);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn scan_winget_updates() -> Vec<PendingAppUpdate> {
     let procs = snapshot_running_processes();
-    let out = Command::new("winget.exe")
+    let out = Command::new(find_winget_exe())
         .args([
             "upgrade",
             "--accept-source-agreements",
@@ -983,22 +1041,7 @@ fn apply_winget_and_running_apps(
                     applied_live += 1;
                     continue;
                 }
-                let ok = Command::new("winget.exe")
-                    .args([
-                        "upgrade",
-                        "--id",
-                        &app.id,
-                        "-e",
-                        "--silent",
-                        "--accept-package-agreements",
-                        "--accept-source-agreements",
-                        "--disable-interactivity",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
+                if run_winget_upgrade_norestart(&app.id, false) {
                     applied_live += 1;
                 }
             }
@@ -1008,24 +1051,7 @@ fn apply_winget_and_running_apps(
                     continue;
                 }
                 // MSIX natively stages side-by-side while in use and activates on next app launch
-                let ok = Command::new("winget.exe")
-                    .args([
-                        "upgrade",
-                        "--id",
-                        &app.id,
-                        "-e",
-                        "--source",
-                        "msstore",
-                        "--silent",
-                        "--accept-package-agreements",
-                        "--accept-source-agreements",
-                        "--disable-interactivity",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
+                if run_winget_upgrade_norestart(&app.id, true) {
                     msix_applied += 1;
                 }
             }
@@ -1034,27 +1060,7 @@ fn apply_winget_and_running_apps(
                     applied_live += 1;
                     continue;
                 }
-                let mut cmd = Command::new("winget.exe");
-                cmd.args([
-                    "upgrade",
-                    "--id",
-                    &app.id,
-                    "-e",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--disable-interactivity",
-                ]);
-                let id_low = app.id.to_ascii_lowercase();
-                if id_low.contains("visualstudiocode") || id_low.contains("cursor") {
-                    cmd.args(["--override", "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS=no"]);
-                }
-                let ok = cmd
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
+                if run_winget_upgrade_norestart(&app.id, false) {
                     applied_live += 1;
                 } else {
                     // Fallback: pre-stage installer on disk so it applies instantly on close
@@ -1071,22 +1077,7 @@ fn apply_winget_and_running_apps(
                 if restart_running_apps {
                     let relaunch_paths = capture_exe_paths_for_pids(&app.running_pids);
                     graceful_close_pids(&app.running_pids);
-                    let ok = Command::new("winget.exe")
-                        .args([
-                            "upgrade",
-                            "--id",
-                            &app.id,
-                            "-e",
-                            "--silent",
-                            "--accept-package-agreements",
-                            "--accept-source-agreements",
-                            "--disable-interactivity",
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-                    if ok {
+                    if run_winget_upgrade_norestart(&app.id, false) {
                         applied_live += 1;
                         if let Some(exe) = relaunch_paths.first() {
                             let _ = Command::new(exe).spawn();
@@ -1115,7 +1106,7 @@ fn stage_running_app_installer(app: &PendingAppUpdate) -> Option<PendingAppUpdat
         .collect();
     let dir = winget_stage_root().join(&safe_id);
     let _ = std::fs::create_dir_all(&dir);
-    let ok = Command::new("winget.exe")
+    let ok = Command::new(find_winget_exe())
         .args([
             "download",
             "--id",
@@ -1165,21 +1156,7 @@ pub fn apply_closed_staged_apps(dry_run: bool) -> usize {
             applied += 1;
             continue;
         }
-        let ok = Command::new("winget.exe")
-            .args([
-                "upgrade",
-                "--id",
-                &app.id,
-                "-e",
-                "--silent",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-                "--disable-interactivity",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let ok = run_winget_upgrade_norestart(&app.id, false);
         if ok {
             applied += 1;
             if let Some(dir) = &app.staged_installer {
@@ -1224,21 +1201,7 @@ pub fn watch_and_apply_staged_apps(max_wait_secs: u64, dry_run: bool) -> Result<
             );
             if pids.is_empty() {
                 if !dry_run {
-                    let ok = Command::new("winget.exe")
-                        .args([
-                            "upgrade",
-                            "--id",
-                            &app.id,
-                            "-e",
-                            "--silent",
-                            "--accept-package-agreements",
-                            "--accept-source-agreements",
-                            "--disable-interactivity",
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
+                    let ok = run_winget_upgrade_norestart(&app.id, false);
                     if ok {
                         total_applied += 1;
                         if let Some(dir) = &app.staged_installer {

@@ -336,6 +336,23 @@ pub fn is_safe_live_reload_driver_class(class_name: &str) -> bool {
     )
 }
 
+/// Returns mandatory no-restart `winget upgrade` switch overrides for installers whose
+/// upstream winget manifests omit `--norestart` / `/norestart` (such as Visual Studio Installer,
+/// VS Code/Cursor InnoSetup, and VC++ Redistributables), guaranteeing `obuntu-win update --live-only`
+/// NEVER triggers an unintended Windows reboot.
+pub fn winget_norestart_args(pkg_id: &str) -> &'static [&'static str] {
+    let low = pkg_id.to_ascii_lowercase();
+    if low.starts_with("microsoft.visualstudiocode") || low.starts_with("anysphere.cursor") {
+        &["--override", "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS=no"]
+    } else if low.starts_with("microsoft.visualstudio.") {
+        &["--override", "update --quiet --wait --norestart"]
+    } else if low.starts_with("microsoft.vcredist.") {
+        &["--custom", "/norestart"]
+    } else {
+        &[]
+    }
+}
+
 /// Evaluates Cyber Essentials Plus v3.3.1 14-day SLA across pending security KBs.
 pub fn evaluate_ceplus_sla(kbs: &[PendingKb]) -> CePlusPatchSla {
     let mut worst_remaining: Option<i32> = None;

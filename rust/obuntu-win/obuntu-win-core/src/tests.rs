@@ -1351,6 +1351,23 @@ Git                          Git.Git                      2.47.0    2.47.1    wi
     assert!(crate::updates::is_safe_live_reload_driver_class("Net"));
     assert!(!crate::updates::is_safe_live_reload_driver_class("DiskDrive"));
     assert!(!crate::updates::is_safe_live_reload_driver_class("System"));
+    assert_eq!(
+        crate::updates::winget_norestart_args("Microsoft.VisualStudio.2022.Community"),
+        &["--override", "update --quiet --wait --norestart"]
+    );
+    assert_eq!(
+        crate::updates::winget_norestart_args("Microsoft.VisualStudio.2022.BuildTools"),
+        &["--override", "update --quiet --wait --norestart"]
+    );
+    assert_eq!(
+        crate::updates::winget_norestart_args("Microsoft.VisualStudioCode.Insiders"),
+        &["--override", "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS=no"]
+    );
+    assert_eq!(
+        crate::updates::winget_norestart_args("Microsoft.VCRedist.2015+.x64"),
+        &["--custom", "/norestart"]
+    );
+    assert!(crate::updates::winget_norestart_args("Git.Git").is_empty());
 
     // 7. WmCommand::HotReload IPC codec roundtrip
     let line = encode_line(&WmCommand::HotReload).expect("encode hotreload");
