@@ -319,8 +319,8 @@
       "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System",
       "name": "AllowClipboardHistory",
       "type": "DWord",
-      "value": 0,
-      "description": "Disable Windows disk/cloud clipboard history (replaced by RAM-only obuntu-win-shell --clipboard)"
+      "value": 1,
+      "description": "Allow local Windows Clipboard History (Win+V) for instant native popup while cloud sync stays disabled"
     },
     {
       "category": "replaced_clipboard",
@@ -328,15 +328,15 @@
       "name": "AllowCrossDeviceClipboard",
       "type": "DWord",
       "value": 0,
-      "description": "Disable Windows cross-device cloud clipboard sync"
+      "description": "Disable Windows cross-device cloud clipboard sync (100% local privacy)"
     },
     {
       "category": "replaced_clipboard",
       "path": "HKCU:\\Software\\Microsoft\\Clipboard",
       "name": "EnableClipboardHistory",
       "type": "DWord",
-      "value": 0,
-      "description": "Disable per-user Windows clipboard history (replaced by Obuntu RAM-only clipboard)"
+      "value": 1,
+      "description": "Enable local per-user Windows Clipboard History (Win+V)"
     },
     {
       "category": "browser_edge",

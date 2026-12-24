@@ -616,7 +616,6 @@ pub fn default_windows_catalog() -> Vec<ResolvedBind> {
         def_bind("SUPER ALT", "E", "exec", "obuntu-expose app", "Windows", "Exposé windows of the active app", Some(HK_EXPOSE_APP)),
         def_bind("SUPER", "grave", "exec", "obuntu-win-shell --switcher", "Windows", "Quick window switcher", Some(HK_SWITCHER)),
         def_bind("SUPER SHIFT", "BackSpace", "exec", "obuntu-toggle gaps", "Windows", "Toggle window gaps (Focus Mode)", Some(HK_GAPS_TOGGLE)),
-        def_bind("SUPER", "V", "exec", "obuntu-clipboard pick", "Windows", "Clipboard history: pick & paste (like Windows Win+V)", Some(HK_CLIPBOARD)),
 
         // --- Navigation & Resizing ---
         def_bind("SUPER", "Left", "movefocus", "l", "Navigation", "Focus window on the left", Some(HK_FOCUS_AL)),
@@ -805,7 +804,7 @@ pub fn match_super_hotkey(vk: u32, shift: bool, ctrl: bool, alt: bool) -> Option
         (false, false, false, x) if x == b'Q' as u32 => Some(HK_CLOSE_Q),
         (false, false, false, x) if x == b'T' as u32 => Some(HK_FLOAT),
         (false, false, false, x) if x == b'J' as u32 => Some(HK_TOGGLE_SPLIT),
-        (false, false, false, x) if x == b'V' as u32 => Some(HK_CLIPBOARD),
+        // Bare Win+V and Win+. always pass through to native Windows Clipboard History & Emoji Picker!
         (false, false, false, x) if x == b'F' as u32 => Some(HK_FULLSCREEN),
         (false, true, false, x) if x == b'F' as u32 => Some(HK_SNAP_MAX),
         (false, false, false, x) if x == b'M' as u32 => Some(HK_MINIMIZE),
@@ -1667,7 +1666,9 @@ mod tests {
         assert_eq!(match_super_hotkey(VK_SPACE, false, false, false), Some(HK_PALETTE));
         assert_eq!(match_super_hotkey(b'I' as u32, false, false, false), Some(HK_SETUP_HUB));
         assert_eq!(match_super_hotkey(b'K' as u32, false, false, false), Some(HK_CHEATSHEET));
-        assert_eq!(match_super_hotkey(b'V' as u32, false, false, false), Some(HK_CLIPBOARD));
+        // Native Windows Win+V (Clipboard History) & Win+. (Emoji Picker) pass through untouched
+        assert_eq!(match_super_hotkey(b'V' as u32, false, false, false), None);
+        assert_eq!(match_super_hotkey(VK_OEM_PERIOD, false, false, false), None);
         assert_eq!(match_super_hotkey(b'J' as u32, false, false, false), Some(HK_TOGGLE_SPLIT));
         assert_eq!(match_super_hotkey(b'L' as u32, true, false, false), Some(HK_LAYOUT));
         assert_eq!(match_super_hotkey(b'W' as u32, false, false, false), Some(HK_CLOSE_W));

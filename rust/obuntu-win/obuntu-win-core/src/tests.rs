@@ -1605,8 +1605,9 @@ unbind = SUPER, Q
     let panel = build_list_json(&loaded, &[], &[]);
     let rows = panel["rows"].as_array().expect("rows array");
     assert!(rows.len() > 80);
-    // Verify Windows-friendly Win keycap label and Win+V Clipboard + Win+I Settings
-    assert!(rows.iter().any(|r| r["combo"] == "Win + V" && r["arg"] == "obuntu-clipboard pick"));
+    // Verify Windows-friendly Win keycap labels (bare Win+V & Win+. pass through to native Windows Clipboard & Emoji)
+    assert!(!rows.iter().any(|r| r["combo"] == "Win + V"));
+    assert!(rows.iter().any(|r| r["combo"] == "Win + Ctrl + V" && r["arg"] == "obuntu-clipboard pick"));
     assert!(rows.iter().any(|r| r["combo"] == "Win + I" && r["arg"] == "obuntu-setup"));
     assert!(rows.iter().any(|r| r["combo"] == "Win + K" && r["arg"] == "obuntu-hotkeys"));
     assert!(build_actions_json().as_array().unwrap().len() >= 30);

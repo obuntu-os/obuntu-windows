@@ -1697,8 +1697,30 @@ fn handle_obuntu_clipboard(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("pick");
     match sub {
         "pick" => {
-            if !try_qs_ipc("clipboard", "toggle", &[]) {
-                let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--clipboard"]);
+            // Use Windows' instant native Clipboard History popup (Win+V)
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
+            };
+            unsafe {
+                let mk = |vk: u16, flags: u32| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                let seq = [
+                    mk(VK_LWIN, 0),
+                    mk(b'V' as u16, 0),
+                    mk(b'V' as u16, KEYEVENTF_KEYUP),
+                    mk(VK_LWIN, KEYEVENTF_KEYUP),
+                ];
+                SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
             }
             Ok(())
         }

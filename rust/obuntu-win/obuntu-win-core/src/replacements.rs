@@ -118,9 +118,9 @@ pub const REPLACED_COMPONENTS: &[ReplacedComponent] = &[
     },
     ReplacedComponent {
         id: "windows-clipboard-cloud",
-        windows_component: "Windows Cloud Clipboard & TextInputHost",
-        obuntu_replacement: "obuntu-win-shell.exe --clipboard (Alt+Shift+V RAM-only + offline secret redactor)",
-        kill_processes: &["TextInputHost"],
+        windows_component: "Windows Cross-Device Cloud Clipboard Sync",
+        obuntu_replacement: "Local Windows Win+V Clipboard & Win+. Emoji (TextInputHost kept alive; cloud sync disabled)",
+        kill_processes: &[],
         remove_appx: &[],
         remove_capabilities: &[],
         disable_services: &[],
