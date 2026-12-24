@@ -31,7 +31,8 @@ USAGE:
   obuntu-win procs [--top N] [--group-svchost] [--json]
   obuntu-win print on|off|status [--dry-run]
   obuntu-win notify <title> [body] [--urgency normal|warn|critical]
-  obuntu-win security-status [--json]
+  obuntu-win clip list|redact <idx>|wipe [--json]
+  obuntu-win security-status [--write-state] [--json]
   obuntu-win harden [--dry-run]
   obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
@@ -466,10 +467,32 @@ fn main() {
                 println!("[linux] security center popup launches obuntu-win-shell.exe --security on Windows");
             }
         }
+        "clip" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            let idx = args
+                .get(2)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_ops::run_clip_cli(sub, idx, as_json) {
+                    eprintln!("clip error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] clip {sub} (RAM-only clipboard ring CLI for Quickshell .qml) runs on Windows");
+            }
+        }
         "security-status" => {
+            let write_state = has_flag(&args, "--write-state");
             #[cfg(windows)]
             {
                 let sec = win_ops::collect_security_summary();
+                if write_state {
+                    let _ = win_ops::write_security_state_json(&sec);
+                }
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&sec).unwrap_or_default());
                 } else {
@@ -487,6 +510,7 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
+                let _ = write_state;
                 println!("[linux] security-status queries live Windows Defender/Firewall/UAC/Update status on Windows");
             }
         }

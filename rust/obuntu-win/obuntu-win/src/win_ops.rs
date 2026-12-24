@@ -3244,6 +3244,101 @@ pub fn collect_security_summary() -> obuntu_win_core::subsystems::SecurityCenter
     summary
 }
 
+/// Writes `%LOCALAPPDATA%\Obuntu\current\security-state.json` atomically so real Quickshell
+/// `.qml` widgets (`SecurityCenter.qml` / `TopBar.qml`) can bind directly to live security state.
+pub fn write_security_state_json(
+    sec: &obuntu_win_core::subsystems::SecurityCenterSummary,
+) -> Result<PathBuf, String> {
+    let dir = default_state_root().join("current");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir current: {e}"))?;
+    let dst = dir.join("security-state.json");
+    let tmp = dir.join("security-state.json.tmp");
+    let json = serde_json::to_string_pretty(sec).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, json).map_err(|e| format!("write tmp: {e}"))?;
+    let _ = std::fs::rename(&tmp, &dst).or_else(|_| std::fs::copy(&tmp, &dst).map(|_| ()));
+    let _ = std::fs::remove_file(&tmp);
+    Ok(dst)
+}
+
+/// UI-agnostic CLI bridge for the RAM-only clipboard ring (`\\.\pipe\obuntu-win-clip`)
+/// so real Quickshell `.qml` `Process` calls can list, redact, or wipe clipboard history.
+pub fn run_clip_cli(action: &str, index: usize, as_json: bool) -> Result<(), String> {
+    use obuntu_win_core::subsystems::{ClipPipeRequest, ClipPipeResponse, CLIPBOARD_PIPE_NAME};
+    let req = match action {
+        "redact" => ClipPipeRequest::Redact { index },
+        "wipe" => ClipPipeRequest::Wipe,
+        _ => ClipPipeRequest::List,
+    };
+    let pipe_w = to_wide(CLIPBOARD_PIPE_NAME);
+    let handle = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        if as_json {
+            println!("{}", serde_json::to_string(&ClipPipeResponse { ok: false, entries: Vec::new() }).unwrap_or_default());
+            return Ok(());
+        }
+        return Err("RAM clipboard ring daemon is not running (start shell supervisor first)".into());
+    }
+    let wire = encode_line(&req)?;
+    let mut written = 0u32;
+    let ok_w = unsafe {
+        WriteFile(
+            handle,
+            wire.as_ptr(),
+            wire.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut resp = ClipPipeResponse {
+        ok: false,
+        entries: Vec::new(),
+    };
+    if ok_w != 0 {
+        let mut buf = vec![0u8; 65536];
+        let mut read_n = 0u32;
+        let ok_r = unsafe {
+            ReadFile(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read_n,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok_r != 0 && read_n > 0 {
+            let s = String::from_utf8_lossy(&buf[..read_n as usize]);
+            if let Ok(parsed) = decode_line::<ClipPipeResponse>(&s) {
+                resp = parsed;
+            }
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+    } else {
+        println!("[clip] {} RAM-only item(s) (ok={}):", resp.entries.len(), resp.ok);
+        for (i, e) in resp.entries.iter().enumerate() {
+            let sec_tag = if e.secret_count > 0 {
+                format!(" [!{} secret]", e.secret_count)
+            } else {
+                String::new()
+            };
+            println!("  [{i}]{sec_tag} {}", e.redacted_preview);
+        }
+    }
+    Ok(())
+}
+
 /// Sends a local desktop notification to `\\.\pipe\obuntu-win-notify` (replaces WpnService),
 /// falling back directly to `obuntu-win-shell.exe --osd` if the supervisor isn't running.
 pub fn send_local_notification(
