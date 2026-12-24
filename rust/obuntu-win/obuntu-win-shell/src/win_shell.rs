@@ -2545,6 +2545,7 @@ pub fn run_supervisor() -> Result<(), String> {
     let mut qs_child = if use_real_quickshell {
         Command::new(&qs_exe)
             .args(["-p", &qs_shell_qml.display().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()
     } else {
@@ -2592,6 +2593,7 @@ pub fn run_supervisor() -> Result<(), String> {
                 if use_real_quickshell {
                     qs_child = Command::new(&qs_exe)
                         .args(["-p", &qs_shell_qml.display().to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
                         .spawn()
                         .ok();
                 } else {
@@ -2621,12 +2623,14 @@ pub fn run_supervisor() -> Result<(), String> {
                     if matches!(q.try_wait(), Ok(Some(_))) {
                         qs_child = Command::new(&qs_exe)
                             .args(["-p", &qs_shell_qml.display().to_string()])
+                            .creation_flags(CREATE_NO_WINDOW)
                             .spawn()
                             .ok();
                     }
                 } else {
                     qs_child = Command::new(&qs_exe)
                         .args(["-p", &qs_shell_qml.display().to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
                         .spawn()
                         .ok();
                 }

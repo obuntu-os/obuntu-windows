@@ -799,7 +799,7 @@ fn main() {
                 println!("[linux] apps (direct Registry installed apps inventory replacing Settings > Apps) runs on Windows");
             }
         }
-        "harden" => {
+        "harden" | "privacy" => {
             #[cfg(windows)]
             {
                 if let Err(e) = win_ops::run_privacy_and_hardening(false, dry_run) {

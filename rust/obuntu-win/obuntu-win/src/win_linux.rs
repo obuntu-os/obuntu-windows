@@ -828,6 +828,7 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
                                 .env("OBUNTU_SECURITY_AREA", area)
                                 .env("OBUNTU_SECURITY_QUIT_ON_CLOSE", "1")
                                 .args(["-p", &qml.display().to_string()])
+                                .creation_flags(CREATE_NO_WINDOW)
                                 .spawn();
                         } else {
                             let _ = Command::new(bin_dir.join("obuntu-win-shell.exe"))
