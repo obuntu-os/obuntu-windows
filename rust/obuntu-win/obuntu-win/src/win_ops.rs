@@ -2718,11 +2718,13 @@ pub fn install_native_binaries(dry_run: bool) -> Result<PathBuf, String> {
         return Ok(bin_dir);
     }
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir bin: {e}"))?;
+    let _ = crate::win_update::cleanup_old_hotswap_binaries(&bin_dir);
     for name in bins {
         let src = cur_dir.join(name);
         let dst = bin_dir.join(name);
         if src.is_file() && src != dst {
-            let _ = std::fs::copy(&src, &dst);
+            let _ = crate::win_update::hot_swap_binary(&src, &dst)
+                .or_else(|_| std::fs::copy(&src, &dst).map(|_| true).map_err(|e| e.to_string()));
         }
     }
     Ok(bin_dir)
@@ -3255,32 +3257,19 @@ pub fn run_audit() -> Vec<AuditCheck> {
     checks
 }
 
-fn reg_key_exists(path: &str) -> bool {
-    let Some((hive, subkey)) = parse_hive_and_subkey(path) else {
-        return false;
-    };
-    let sub_w = to_wide(&subkey);
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let ok = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) } == 0;
-    if ok {
-        unsafe { RegCloseKey(hkey) };
-    }
-    ok
-}
-
-/// Fast native Win32 Registry check for staged Windows Update / CBS reboots.
+/// Fast native Win32 Registry check for staged Windows Update / CBS reboots
+/// (filters benign user-temp PendingFileRenameOperations noise).
 pub fn detect_windows_update_reboot_pending() -> (bool, String) {
-    let mut reasons = Vec::new();
-    if reg_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
-        reasons.push("WindowsUpdate RebootRequired");
-    }
-    if reg_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
-        reasons.push("CBS RebootPending");
-    }
-    if reasons.is_empty() {
-        (false, "none".into())
+    let kb = crate::win_update::inspect_kernel_baseline_state(&[]);
+    if kb.reboot_required {
+        (true, kb.reasons.join(" + "))
+    } else if kb.pfro_noise_filtered > 0 {
+        (
+            false,
+            format!("none (filtered {} benign PFRO temp entries)", kb.pfro_noise_filtered),
+        )
     } else {
-        (true, reasons.join(" + "))
+        (false, "none".into())
     }
 }
 
@@ -3866,6 +3855,47 @@ pub fn run_vm_verify() -> (bool, Vec<VerifyStep>) {
         detail: format!(
             "ClipboardRing={ring_ok} UsbDecoder={usb_ok} SecuritySummary={} UpdateRebootPending={}",
             sec.overall_status, sec.update_reboot_pending
+        ),
+    });
+
+    // 17. Rebootless patching core invariants: Hotpatch eligibility, PFRO noise filter, running-app strategies & CE+ SLA
+    let hp_home = obuntu_win_core::updates::HotpatchEligibility::evaluate(
+        "Windows 11 Home 26H2",
+        Some(true),
+        Some(true),
+        false,
+    );
+    let (pfro_sys, pfro_noise) = obuntu_win_core::updates::classify_pfro_entries(&[
+        r"\??\C:\Users\Demo\AppData\Local\Temp\chrome_tmp.dll".into(),
+        r"\??\C:\Windows\System32\ntoskrnl.exe".into(),
+    ]);
+    let strat_msix = obuntu_win_core::updates::classify_running_app_strategy(
+        "9N0DX20HK701",
+        "Windows Terminal",
+        "msstore",
+        true,
+    );
+    let strat_code = obuntu_win_core::updates::classify_running_app_strategy(
+        "Microsoft.VisualStudioCode",
+        "VS Code",
+        "winget",
+        true,
+    );
+    let upd_ok = !hp_home.eligible
+        && pfro_sys.len() == 1
+        && pfro_noise == 1
+        && strat_msix == obuntu_win_core::updates::RunningAppStrategy::MsixDeferInUse
+        && strat_code == obuntu_win_core::updates::RunningAppStrategy::SideBySideLive;
+    steps.push(VerifyStep {
+        name: "rebootless_patching_and_running_apps".into(),
+        passed: upd_ok,
+        detail: format!(
+            "HomeHotpatchHonest={} PfroFilter=({}sys/{}noise) MsixDefer={:?} SideBySide={:?}",
+            !hp_home.eligible,
+            pfro_sys.len(),
+            pfro_noise,
+            strat_msix,
+            strat_code
         ),
     });
 

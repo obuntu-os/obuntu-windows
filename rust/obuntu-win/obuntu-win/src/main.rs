@@ -12,6 +12,8 @@ mod win_ops;
 mod win_phase4;
 #[cfg(windows)]
 mod win_sys;
+#[cfg(windows)]
+mod win_update;
 
 #[cfg(not(windows))]
 use obuntu_win_core::manifests::{
@@ -37,6 +39,7 @@ USAGE:
   obuntu-win notify <title> [body] [--urgency normal|warn|critical]
   obuntu-win clip list|redact <idx>|wipe [--json]
   obuntu-win security-status [--write-state] [--json]
+  obuntu-win update|patch [--check|--apply|--live-only|--stage-only|--obuntu-only|--apply-staged|--watch-staged|--restart-apps|--bar-chip|--install-task|--uninstall-task] [--hotswap-dir <root> <ver>] [--reload-drivers <class>] [--restart-service <svc>] [--active-hours START-END] [--dry-run] [--json]
   obuntu-win sys status|audio|power|network [args...] [--json]
   obuntu-win bloat-audit [--json]
   obuntu-win startup list|disable <name>|enable <name>|prune-bloat [--dry-run] [--json]
@@ -525,6 +528,77 @@ fn main() {
             {
                 let _ = write_state;
                 println!("[linux] security-status queries live Windows Defender/Firewall/UAC/Update status on Windows");
+            }
+        }
+        "update" | "patch" => {
+            let check_flag = has_flag(&args, "--check");
+            let apply_flag = has_flag(&args, "--apply");
+            let live_only = has_flag(&args, "--live-only");
+            let stage_only = has_flag(&args, "--stage-only");
+            let obuntu_only = has_flag(&args, "--obuntu-only");
+            let apply_staged = has_flag(&args, "--apply-staged");
+            let watch_staged = has_flag(&args, "--watch-staged");
+            let restart_apps = has_flag(&args, "--restart-apps");
+            let bar_chip_only = has_flag(&args, "--bar-chip");
+            let install_task = has_flag(&args, "--install-task");
+            let uninstall_task = has_flag(&args, "--uninstall-task");
+            let reload_driver_class = flag_val(&args, "--reload-drivers");
+            let restart_service = flag_val(&args, "--restart-service");
+            let hotswap_dir = args.iter().position(|a| a == "--hotswap-dir").and_then(|i| {
+                let root = args.get(i + 1)?;
+                let ver = args.get(i + 2)?;
+                Some((std::path::PathBuf::from(root), ver.clone()))
+            });
+            let active_hours = flag_val(&args, "--active-hours").and_then(|v| {
+                let mut p = v.split('-');
+                let s = p.next()?.trim().parse::<u32>().ok()?;
+                let e = p.next()?.trim().parse::<u32>().ok()?;
+                Some((s % 24, e % 24))
+            });
+            let check_only = check_flag
+                || (!apply_flag
+                    && !live_only
+                    && !stage_only
+                    && !obuntu_only
+                    && !apply_staged
+                    && !watch_staged
+                    && !bar_chip_only
+                    && !install_task
+                    && !uninstall_task
+                    && reload_driver_class.is_none()
+                    && restart_service.is_none()
+                    && hotswap_dir.is_none());
+            #[cfg(windows)]
+            {
+                let opts = win_update::UpdateOptions {
+                    check_only,
+                    apply: apply_flag,
+                    live_only,
+                    stage_only,
+                    obuntu_only,
+                    apply_staged_apps: apply_staged,
+                    watch_staged_apps: watch_staged,
+                    restart_running_apps: restart_apps,
+                    bar_chip_only,
+                    install_task,
+                    uninstall_task,
+                    reload_driver_class,
+                    restart_service,
+                    hotswap_dir,
+                    active_hours,
+                    dry_run,
+                    as_json,
+                };
+                if let Err(e) = win_update::run_update_cli(opts) {
+                    eprintln!("update error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!(
+                    "[linux] obuntu-win update (check={check_only}, apply={apply_flag}, live_only={live_only}, watch_staged={watch_staged}, bar_chip={bar_chip_only}, restart_apps={restart_apps}, dry_run={dry_run}) runs on Windows"
+                );
             }
         }
         "sys" => {

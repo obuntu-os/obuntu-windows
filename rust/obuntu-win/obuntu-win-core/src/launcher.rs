@@ -285,6 +285,24 @@ pub fn builtin_palette_items() -> Vec<PaletteItem> {
             action: PaletteAction::BuiltIn("doctor".into()),
         },
         PaletteItem {
+            title: "Security & Live-Patch Center (Obuntu)".into(),
+            subtitle: "Zero-reboot layers, running-app patching, staged KBs & CE+ SLA (Alt+Shift+U)".into(),
+            category: "Security".into(),
+            action: PaletteAction::BuiltIn("updates_center".into()),
+        },
+        PaletteItem {
+            title: "Live-Patch All Now — 0 Reboots (Defender, Apps, Obuntu)".into(),
+            subtitle: "Apply every zero-reboot layer + stage running apps & Windows Updates".into(),
+            category: "Updates".into(),
+            action: PaletteAction::BuiltIn("live_patch_now".into()),
+        },
+        PaletteItem {
+            title: "Hot-Swap Obuntu & Flea Binaries (No Reboot)".into(),
+            subtitle: "Atomic NTFS rename-in-place upgrade + live WM reload".into(),
+            category: "Updates".into(),
+            action: PaletteAction::BuiltIn("hotswap_obuntu".into()),
+        },
+        PaletteItem {
             title: "Choose Browser & Purge Microsoft Edge".into(),
             subtitle: "Interactive browser selector (Zen/Brave/Firefox/LibreWolf/Chromium)".into(),
             category: "Apps".into(),

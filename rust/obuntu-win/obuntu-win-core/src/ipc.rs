@@ -44,6 +44,8 @@ pub enum WmCommand {
     CycleLayout,
     ReloadTheme { theme_id: String },
     ToggleShowDesktop,
+    /// Zero-drop binary hot-swap reload: persists workspaces to `wm-hotreload.json` and exits with code 43.
+    HotReload,
     Exit,
 }
 

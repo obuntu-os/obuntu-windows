@@ -952,7 +952,27 @@ pub fn apt_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "update" => {
-            println!("[apt] Obuntu zero-WSL package bridge ready ({} native packages + local .deb engine).", obuntu_win_core::linux_compat::UBUNTU_PACKAGE_BRIDGE.len());
+            println!("[apt] Obuntu zero-WSL package bridge ready ({} native packages + local .deb engine). Running live update check...", obuntu_win_core::linux_compat::UBUNTU_PACKAGE_BRIDGE.len());
+            let _ = crate::win_update::run_update_cli(crate::win_update::UpdateOptions {
+                check_only: true,
+                ..Default::default()
+            });
+            Ok(())
+        }
+        "upgrade" => {
+            let _ = crate::win_update::run_update_cli(crate::win_update::UpdateOptions {
+                live_only: true,
+                apply_staged_apps: true,
+                ..Default::default()
+            })?;
+            Ok(())
+        }
+        "full-upgrade" | "dist-upgrade" => {
+            let _ = crate::win_update::run_update_cli(crate::win_update::UpdateOptions {
+                apply: true,
+                apply_staged_apps: true,
+                ..Default::default()
+            })?;
             Ok(())
         }
         "search" => {

@@ -44,6 +44,8 @@ fn main() {
             win_shell::run_switcher_overlay()
         } else if args.iter().any(|a| a == "--ai") {
             win_shell::run_ai_overlay()
+        } else if args.iter().any(|a| a == "--updates") {
+            win_shell::run_updates_overlay()
         } else if let Some(pos) = args.iter().position(|a| a == "--notes") {
             let file = args.get(pos + 1).filter(|a| !a.starts_with('-')).map(std::path::PathBuf::from);
             win_shell::run_notes_overlay(file)
