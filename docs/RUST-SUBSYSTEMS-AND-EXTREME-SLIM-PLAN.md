@@ -135,5 +135,8 @@ Beyond the existing 65 services, 12 per-user templates, 24 OEM services, 8 FODs,
     - `obuntu-win tasks list|bloat|disable|enable [--json]` — guarded Scheduled Task manager enforcing `PROTECTED_TASK_PREFIXES` (Update/Defender/TRIM/Obuntu never touched, replaces `taskschd.msc`)
     - `obuntu-win firewall status|rules [--inbound|--outbound] [--allow-only] [--json]` — read-only Windows Defender Firewall profile & rule viewer (replaces `wf.msc`)
     - `obuntu-win apps list [--bloat] [--json]` — <5 ms direct Registry Uninstall inventory classifying protected runtimes vs OEM bloat (replaces Settings > Installed Apps)
-- **Phase 6 (Live Verification on Disposable VM -> `DESKTOP-C3CGFUR`):**
+- **Phase 6 (Implemented on `feat/rust-subsystems-extreme-slim` — Native Rust 1:1 Shim Bridge for All 72 Real Obuntu Quickshell `.qml` Files):**
+  - `obuntu-win-core::qml_bridge` + `obuntu-win/src/win_qml_bridge.rs` + 22 new shims in `NATIVE_LINUX_SHIMS`:
+    - `wl-copy` / `wl-paste` (direct Win32 `CF_UNICODETEXT`), `xdg-open` / `obuntu-launch`, `wpctl` (exact `Volume: 0.75 [MUTED]` + `5%+`/`5%-` via sub-2ms Win32 Core Audio COM), `brightnessctl` (exact `-m` CSV), `nmcli` (exact `-t` terse Wi-Fi/Ethernet/Tailscale output for `TopBar.qml`, `NetworkSection.qml`, `QuickPanel.qml`), `notify-send` / `obuntu-osd` / `obuntu-notify-ctl`, `obuntu-secureboot`, `obuntu-malware` (live Windows Defender), `obuntu-netinfo` (active + ping JSON), `obuntu-network`, `obuntu-vpn`, `obuntu-tailscale`, `obuntu-display`, `obuntu-window`, `obuntu-dock`, `obuntu-theme-set`, `obuntu-mem`, and security-guarded `pkill`.
+- **Phase 7 (Live Verification on Disposable VM -> `DESKTOP-C3CGFUR`):**
   - Run `obuntu-win vm-verify` + post-reboot footprint measurement (`audit --json`, `procs --group-svchost --json`) in disposable Windows 11 VM, then benchmark on `DESKTOP-C3CGFUR` and publish verified before/after RAM, process, `svchost`, non-paged pool, and disk deltas.

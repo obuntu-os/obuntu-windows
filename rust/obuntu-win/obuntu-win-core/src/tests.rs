@@ -1071,6 +1071,83 @@ Action:                               Allow
 }
 
 #[test]
+fn phase6_qml_bridge_formatters_and_shims_work() {
+    use crate::linux_compat::NATIVE_LINUX_SHIMS;
+    use crate::qml_bridge::{
+        build_display_qml_json, build_malware_qml_json, build_netinfo_active_json,
+        build_secureboot_qml_json, format_brightnessctl_machine, format_wpctl_volume,
+        parse_netsh_wifi_scan, parse_windows_ping_ms, parse_wpctl_volume_target,
+    };
+    use crate::subsystems::{AudioStatus, NetworkStatus};
+    use crate::win_utils::DisplayInfo;
+
+    // 1. wpctl exact stdout & target math
+    assert_eq!(
+        format_wpctl_volume(&AudioStatus { volume_pct: 75, muted: false, backend: "wasapi".into() }),
+        "Volume: 0.75"
+    );
+    assert_eq!(
+        format_wpctl_volume(&AudioStatus { volume_pct: 40, muted: true, backend: "wasapi".into() }),
+        "Volume: 0.40 [MUTED]"
+    );
+    assert_eq!(parse_wpctl_volume_target("5%+", 70), Some(75));
+    assert_eq!(parse_wpctl_volume_target("5%-", 3), Some(0));
+    assert_eq!(parse_wpctl_volume_target("0.60", 10), Some(60));
+
+    // 2. brightnessctl machine CSV
+    assert_eq!(format_brightnessctl_machine(82), "backlight,backlight,82,82%,100");
+
+    // 3. netsh wifi scan -> nmcli -t terse lines
+    let scan = r#"
+SSID 1 : Obuntu:Home
+    Authentication          : WPA2-Personal
+    BSSID 1                 : aa:bb:cc:dd:ee:ff
+         Signal             : 91%
+SSID 2 : CafeFree
+    Authentication          : Open
+    BSSID 1                 : 11:22:33:44:55:66
+         Signal             : 64%
+"#;
+    let lines = parse_netsh_wifi_scan(scan, Some("Obuntu:Home"));
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], "*:Obuntu\\:Home:91:WPA2-Personal");
+    assert_eq!(lines[1], ":CafeFree:64:");
+
+    // 4. ping.exe ms parser
+    assert_eq!(parse_windows_ping_ms("Reply from 1.1.1.1: bytes=32 time=14ms TTL=56"), (true, 14.0));
+    assert_eq!(parse_windows_ping_ms("Reply from 127.0.0.1: bytes=32 time<1ms TTL=128"), (true, 0.5));
+    assert_eq!(parse_windows_ping_ms("Request timed out."), (false, -1.0));
+
+    // 5. Real QML JSON contracts
+    assert_eq!(build_secureboot_qml_json(Some(true))["state"], "on");
+    assert_eq!(build_malware_qml_json(true)["mode"], "full");
+    let djson = build_display_qml_json(&[DisplayInfo {
+        name: r"\\.\DISPLAY1".into(),
+        primary: true,
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+    }]);
+    assert_eq!(djson["monitors"][0]["width"], 1920);
+    let njson = build_netinfo_active_json(&NetworkStatus {
+        connected: true,
+        wifi_ssid: Some("Obuntu-5G".into()),
+        wifi_signal_pct: Some(90),
+        ethernet_up: false,
+        tailscale_ip: Some("100.64.0.1".into()),
+    });
+    assert_eq!(njson["ok"], true);
+    assert_eq!(njson["dev"], "Wi-Fi");
+
+    // 6. All essential Quickshell QML shims registered
+    for req in ["wl-copy", "wl-paste", "xdg-open", "wpctl", "brightnessctl", "nmcli", "notify-send", "obuntu-secureboot", "obuntu-malware", "obuntu-display", "obuntu-window"] {
+        assert!(NATIVE_LINUX_SHIMS.iter().any(|(k, _)| *k == req), "missing QML shim {req}");
+    }
+}
+
+#[test]
 fn rebootless_patching_hotpatch_pfro_running_apps_and_ceplus_sla() {
     use crate::updates::{
         classify_pfro_entries, classify_running_app_strategy, evaluate_ceplus_sla,

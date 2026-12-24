@@ -944,7 +944,12 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             }
             Err(format!("install Git or busybox (`obuntu-win apt install busybox`) for native '{cmd}'"))
         }
-        other => Err(format!("unknown native Obuntu command '{other}'")),
+        other => {
+            if let Some(res) = crate::win_qml_bridge::dispatch_qml_shim(other, args) {
+                return res;
+            }
+            Err(format!("unknown native Obuntu command '{other}'"))
+        }
     }
 }
 
