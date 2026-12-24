@@ -20,6 +20,7 @@ fn print_help() {
         "obuntu-win {} — Native Rust Lightweight Windows Orchestrator (Zero ISO Redistribution)
 
 USAGE:
+  obuntu-win setup [--gui | --tui]   (launch Native Rust GUI Setup App or interactive PowerShell TUI)
   obuntu-win audit [--json]
   obuntu-win debloat [--profile minimal|workstation|enterprise] [--keep-xbox] [--keep-onedrive] [--dry-run]
   obuntu-win slim [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--dry-run] [--json]
@@ -82,6 +83,53 @@ fn main() {
         .unwrap_or(Profile::Workstation);
 
     match args[0].as_str() {
+        "setup" => {
+            let want_tui = has_flag(&args, "--tui");
+            #[cfg(windows)]
+            {
+                let cur_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                if want_tui {
+                    let candidates = [
+                        cur_dir.join("..\\..\\scripts\\obuntu-windows.ps1"),
+                        cur_dir.join("scripts\\obuntu-windows.ps1"),
+                        std::path::PathBuf::from("scripts\\obuntu-windows.ps1"),
+                    ];
+                    if let Some(script) = candidates.into_iter().find(|p| p.is_file()) {
+                        let _ = std::process::Command::new("powershell.exe")
+                            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                            .arg(&script)
+                            .status();
+                    } else {
+                        println!("[setup] PowerShell TUI script not found beside binary; launching native GUI Setup App...");
+                        let shell = cur_dir.join("obuntu-win-shell.exe");
+                        let _ = std::process::Command::new(shell).arg("--setup").spawn();
+                    }
+                } else {
+                    let bin_dir = obuntu_win_core::theme::default_state_root().join("bin");
+                    let shell = if cur_dir.join("obuntu-win-shell.exe").is_file() {
+                        cur_dir.join("obuntu-win-shell.exe")
+                    } else if bin_dir.join("obuntu-win-shell.exe").is_file() {
+                        bin_dir.join("obuntu-win-shell.exe")
+                    } else {
+                        std::path::PathBuf::from("obuntu-win-shell.exe")
+                    };
+                    match std::process::Command::new(&shell).arg("--setup").spawn() {
+                        Ok(_) => println!("[setup] Launched native Obuntu for Windows GUI Setup App ({}).", shell.display()),
+                        Err(e) => {
+                            eprintln!("setup error: failed to launch {}: {e}", shell.display());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux] setup (tui={want_tui}) launches Native Rust GUI Setup App or PowerShell TUI on Windows");
+            }
+        }
         "theme" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
             if sub == "list" {

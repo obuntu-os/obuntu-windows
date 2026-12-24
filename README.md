@@ -24,16 +24,20 @@ Canonical themes, CLI/SDK privacy opt-outs, Hyprland configs, Quickshell UI toke
   - Native `obuntu` POSIX shell + 37 command shims (`obuntu`, `bash`, `sh`, `apt`, `dpkg`, `sudo`, `systemctl`, `journalctl`, `ls`, `grep`, `free`, `df`, `uname`, `flea`, `obuntu-*`) + native Rust `.deb` package engine + optional `obuntu-win linux purge-wsl`
 - **Zero Windows ISO Redistribution**: Local BYO-ISO slimmer in [`windows/scripts/build-slim-iso.ps1`](windows/scripts/build-slim-iso.ps1).
 
-## Quick Start
+## Quick Start — Native GUI Setup App OR PowerShell Arrow-Key TUI
 
 ```powershell
-# Interactive setup (defaults pre-selected; optional zero-VM Obuntu layer is toggle 9)
+# Option A: Native Rust GUI Setup App (zero WebView2 / zero Electron / zero extra installs)
+.\dist\windows\obuntu-win.exe setup
+# (or from PowerShell: .\scripts\obuntu-windows.ps1 -Gui)
+
+# Option B: Interactive PowerShell Arrow-Key TUI ([G] switches to Native GUI App anytime)
 .\scripts\obuntu-windows.ps1
 
-# Or directly with the native Rust CLI:
+# Option C: Direct CLI
 .\dist\windows\obuntu-win.exe doctor
 .\dist\windows\obuntu-win.exe apply --profile workstation --shell replace --theme obuntu-obsidian --browser auto
-.\dist\windows\obuntu-win.exe slim --compact-os --winsxs   # Extreme security-safe RAM, svchost, OEM & disk slimming
+.\dist\windows\obuntu-win.exe slim --winsxs --compact-os --no-hiberfil --cap-pagefile 8192
 .\dist\windows\obuntu-win.exe linux enable                 # Optional: enable zero-VM native Obuntu shell & commands
 ```
 

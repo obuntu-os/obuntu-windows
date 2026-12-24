@@ -122,6 +122,35 @@
     "Print.Fax.Scan~~~~0.0.1.0",
     "OneCoreUAP.OneSync~~~~0.0.1.0"
   ],
+  "safe_optional_features_remove": [
+    "Printing-XPSServices-Features",
+    "WorkFolders-Client",
+    "MediaPlayback",
+    "WindowsMediaPlayer",
+    "SMB1Protocol",
+    "Internet-Explorer-Optional-amd64",
+    "Recall",
+    "SearchEngine-Client-Package"
+  ],
+  "oem_bloat_appx_patterns": [
+    "AD2F1837.",
+    "HPPrinterControl",
+    "HPAudioCenter",
+    "DellInc.",
+    "LenovoCompanion",
+    "E046963F.",
+    "B9ECED6F.",
+    "McAfee",
+    "WildTangent",
+    "king.com.",
+    "SpotifyAB.SpotifyMusic",
+    "Disney.37853FC22B2CE",
+    "BytedancePte.Ltd.TikTok",
+    "Facebook.InstagramBeta",
+    "Facebook.Facebook",
+    "7EE7776C.LinkedInforWindows",
+    "AdobeNotificationClient"
+  ],
   "services": [
     {
       "name": "DiagTrack",

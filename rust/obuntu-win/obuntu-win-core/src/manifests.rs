@@ -105,6 +105,10 @@ pub struct ServicesManifest {
     pub oem_bloat_services_disable: Vec<String>,
     #[serde(default)]
     pub safe_capabilities_remove: Vec<String>,
+    #[serde(default)]
+    pub safe_optional_features_remove: Vec<String>,
+    #[serde(default)]
+    pub oem_bloat_appx_patterns: Vec<String>,
     pub services: Vec<ServiceRule>,
     pub scheduled_tasks_disable: Vec<String>,
 }

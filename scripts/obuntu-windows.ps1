@@ -52,6 +52,7 @@ param(
     [string]$FileManager = "flea",
 
     [switch]$Defaults,
+    [switch]$Gui,
     [switch]$DryRun,
     [switch]$Audit,
     [switch]$Doctor,
@@ -64,6 +65,8 @@ param(
     [switch]$SkipHardening,
     [switch]$SkipDesktop,
     [switch]$SkipPackages,
+    [switch]$InstallExtraPackages,
+    [switch]$DeepDiskSlim,
     [switch]$KeepXbox,
     [switch]$KeepOneDrive,
     [switch]$DisableSearchIndexer,
@@ -143,6 +146,14 @@ function Find-ObuntuWinRustExe {
 }
 
 $RustExe = Find-ObuntuWinRustExe
+if ($Gui) {
+    if ($RustExe) {
+        & $RustExe setup --gui
+        exit $LASTEXITCODE
+    }
+    Write-Warning "[obuntu-win] Native Rust binary not built yet; falling back to PowerShell TUI."
+}
+
 if ($RustExe) {
     Write-Host "[obuntu-win] Using native Rust suite: $RustExe" -ForegroundColor Green
     $rArgs = @()
@@ -158,6 +169,7 @@ if ($RustExe) {
         $rArgs += @("doctor")
     } elseif ($Defaults) {
         $rArgs += @("apply", "--profile", $Profile, "--shell", $ShellMode, "--theme", $Theme, "--browser", $Browser)
+        if ($DeepDiskSlim)    { $rArgs += @("--winsxs", "--compact-os", "--no-hiberfil", "--cap-pagefile") }
         if ($KeepXbox)        { $rArgs += "--keep-xbox" }
         if ($KeepOneDrive)    { $rArgs += "--keep-onedrive" }
         if ($WithObuntuLinux) { $rArgs += "--with-linux" }
@@ -213,55 +225,161 @@ if ($Audit) {
     return
 }
 
-# --- Interactive checklist (mirrors scripts/obuntu-customize.sh) ---
+# --- Interactive Arrow-Key TUI (zero extra installs by default; [G] switches to Native Rust GUI App) ---
 $optDebloat   = -not $SkipDebloat
 $optPrivacy   = -not $SkipPrivacy
 $optHardening = -not $SkipHardening
 $optDesktop   = -not $SkipDesktop
-$optPackages  = -not $SkipPackages
+$optDeepDisk  = $true
+$optPackages  = [bool]$InstallExtraPackages -and (-not $SkipPackages)
 $optTailscale = [bool]$InstallTailscale
 $optOllama    = [bool]$InstallOllama
 $optObuntuLin = [bool]$WithObuntuLinux
 $optPurgeWsl  = [bool]$PurgeWsl
 
+$browserList = @("auto", "zen", "brave", "firefox", "librewolf", "vivaldi", "chromium", "chrome", "keep-edge")
+$themeList   = @("obuntu-obsidian", "tokyo-night", "catppuccin-mocha", "nord", "gruvbox-dark", "dracula", "rose-pine", "everforest-dark", "kanagawa", "solarized-dark")
+$bIdx = [Math]::Max(0, [Array]::IndexOf($browserList, $Browser))
+$tIdx = [Math]::Max(0, [Array]::IndexOf($themeList, $Theme))
+
 if (-not $Defaults -and [Environment]::UserInteractive) {
     function Mark([bool]$v) { if ($v) { "x" } else { " " } }
+    $cursor = 0
+    $useRawKeys = $false
+    try {
+        if ($Host.UI -and $Host.UI.RawUI -and -not [Console]::IsInputRedirected) { $useRawKeys = $true }
+    } catch { $useRawKeys = $false }
+
     while ($true) {
-        Write-Host ""
-        Write-Host "========================================================================" -ForegroundColor Cyan
-        Write-Host "  Obuntu for Windows — Native Lightweight Workstation Customizer" -ForegroundColor Cyan
-        Write-Host "  (Genuine Windows preserved; Windows Update, Defender & BitLocker kept)" -ForegroundColor DarkCyan
-        Write-Host "========================================================================" -ForegroundColor Cyan
-        Write-Host ("  1) [{0}] Debloat inbox AppX apps, telemetry tasks & safe background services" -f (Mark $optDebloat))
-        Write-Host ("  2) [{0}] Zero-telemetry policies, Copilot/Recall block, browser policies & 17 CLI opt-outs" -f (Mark $optPrivacy))
-        Write-Host ("  3) [{0}] Cyber Essentials Plus hardening (Firewall, UAC, SMBv1 off, AutoRun off, PUA block)" -f (Mark $optHardening))
-        Write-Host ("  4) [{0}] Install optional CLI/browser tools via winget (Terminal, Yazi, etc.)" -f (Mark $optPackages))
-        Write-Host ("  5) [{0}] Apply Hyprland-parity desktop configs & live theme ({1}, mode: {2})" -f (Mark $optDesktop), $Theme, $ShellMode)
-        Write-Host ("  6) [ ] Toggle shell mode (currently: {0} — overlay=safe default, replace=Explorer-free)" -f $ShellMode)
-        Write-Host ("  7) [{0}] Optional: Install Tailscale Mesh VPN" -f (Mark $optTailscale))
-        Write-Host ("  8) [{0}] Optional: Install Ollama local LLM engine" -f (Mark $optOllama))
-        Write-Host ("  9) [{0}] Optional: Native zero-WSL Obuntu .deb & command layer (apt/dpkg/systemctl/obuntu-*)" -f (Mark $optObuntuLin))
-        Write-Host (" 10) [{0}] Optional: Remove WSL2 / VirtualMachinePlatform overhead" -f (Mark $optPurgeWsl))
-        Write-Host ""
-        $ans = Read-Host "Toggle 1-10, [a] Apply now, [d] Dry-run preview, or [q] Quit"
-        switch ($ans.ToLowerInvariant()) {
-            "1"  { $optDebloat   = -not $optDebloat }
-            "2"  { $optPrivacy   = -not $optPrivacy }
-            "3"  { $optHardening = -not $optHardening }
-            "4"  { $optPackages  = -not $optPackages }
-            "5"  { $optDesktop   = -not $optDesktop }
-            "6"  { $ShellMode = if ($ShellMode -eq "overlay") { "replace" } else { "overlay" } }
-            "7"  { $optTailscale = -not $optTailscale }
-            "8"  { $optOllama    = -not $optOllama }
-            "9"  { $optObuntuLin = -not $optObuntuLin }
-            "10" { $optPurgeWsl  = -not $optPurgeWsl }
-            "d" { $DryRun = $true; break }
-            "a" { break }
-            ""  { break }
-            "q" { Write-Host "Cancelled."; return }
+        $rows = @(
+            @{ Kind = "bool"; Key = "debloat";   Label = "Debloat inbox AppX, OEM bloat, unused Optional Features (-Remove) & 65+ non-security services"; Val = $optDebloat }
+            @{ Kind = "bool"; Key = "privacy";   Label = "Zero-telemetry policies, Copilot/Recall/WSAIFabricSvc removal & 17 CLI opt-outs"; Val = $optPrivacy }
+            @{ Kind = "bool"; Key = "hardening"; Label = "Cyber Essentials Plus hardening (Firewall, UAC, SMBv1 off, AutoRun off — security kept 100%)"; Val = $optHardening }
+            @{ Kind = "bool"; Key = "desktop";   Label = "Explorer-Free Obuntu Desktop (24px Top Bar + 36px Dock + Hyprland WM + Flea)"; Val = $optDesktop }
+            @{ Kind = "bool"; Key = "deepdisk";  Label = "Deep Disk Slimming (CompactOS, WinSxS cleanup, disable hiberfil, cap pagefile 8 GB, VSS 2%)"; Val = $optDeepDisk }
+            @{ Kind = "cycle"; Key = "shell";    Label = "Shell Mode    [< / >]: $ShellMode (replace = Explorer-free, overlay = keep Explorer)"; Val = $true }
+            @{ Kind = "cycle"; Key = "browser";  Label = "Browser       [< / >]: $($browserList[$bIdx]) (Edge purged once alternative verified)"; Val = $true }
+            @{ Kind = "cycle"; Key = "theme";    Label = "Obuntu Theme  [< / >]: $($themeList[$tIdx])"; Val = $true }
+            @{ Kind = "bool"; Key = "obuntulin"; Label = "Optional: Native zero-WSL Obuntu .deb & command layer (0 MB VM, opt-in)"; Val = $optObuntuLin }
+            @{ Kind = "bool"; Key = "purgewsl";  Label = "Optional: Remove WSL2 / VirtualMachinePlatform hypervisor overhead"; Val = $optPurgeWsl }
+            @{ Kind = "bool"; Key = "packages";  Label = "Optional: Install extra CLI tools via winget (OFF by default — zero extra installs)"; Val = $optPackages }
+            @{ Kind = "bool"; Key = "tailscale"; Label = "Optional: Install Tailscale Mesh VPN"; Val = $optTailscale }
+            @{ Kind = "bool"; Key = "ollama";    Label = "Optional: Install Ollama local LLM engine"; Val = $optOllama }
+        )
+
+        if ($useRawKeys) { Clear-Host } else { Write-Host "" }
+        Write-Host "==============================================================================" -ForegroundColor Cyan
+        Write-Host "  Obuntu for Windows — Interactive Setup TUI  (Zero Bloat Pre-Installed)" -ForegroundColor Cyan
+        Write-Host "  Protected: Windows Update [OK]  Defender [OK]  Firewall [OK]  UAC [OK]" -ForegroundColor Green
+        Write-Host "==============================================================================" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $r = $rows[$i]
+            $sel = ($useRawKeys -and $i -eq $cursor)
+            $pfx = if ($sel) { " > " } else { "   " }
+            $box = if ($r.Kind -eq "bool") { "[$(Mark $r.Val)]" } else { "<*>" }
+            $line = "{0}{1,2}) {2} {3}" -f $pfx, ($i + 1), $box, $r.Label
+            if ($sel) {
+                Write-Host $line -ForegroundColor Black -BackgroundColor Cyan
+            } elseif ($r.Kind -eq "cycle") {
+                Write-Host $line -ForegroundColor Yellow
+            } elseif ($r.Val) {
+                Write-Host $line -ForegroundColor White
+            } else {
+                Write-Host $line -ForegroundColor DarkGray
+            }
         }
-        if ($ans -in @("a", "A", "d", "D", "")) { break }
+        Write-Host ""
+        if ($useRawKeys) {
+            Write-Host "  [Up/Down] Move   [Space] Toggle   [Left/Right] Cycle   [G] Native GUI App" -ForegroundColor DarkCyan
+            Write-Host "  [A] Apply Now    [D] Dry-Run      [U] Audit            [R] Restore Explorer  [Q] Quit" -ForegroundColor DarkCyan
+            $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            $vk  = $key.VirtualKeyCode
+            $ch  = [char]::ToLowerInvariant($key.Character)
+            if ($vk -eq 38) { $cursor = ($cursor - 1 + $rows.Count) % $rows.Count; continue }
+            if ($vk -eq 40) { $cursor = ($cursor + 1) % $rows.Count; continue }
+            if ($vk -eq 37 -or $vk -eq 39) {
+                $dir = if ($vk -eq 39) { 1 } else { -1 }
+                switch ($rows[$cursor].Key) {
+                    "shell"   { $ShellMode = if ($ShellMode -eq "replace") { "overlay" } else { "replace" } }
+                    "browser" { $bIdx = ($bIdx + $dir + $browserList.Count) % $browserList.Count; $Browser = $browserList[$bIdx] }
+                    "theme"   { $tIdx = ($tIdx + $dir + $themeList.Count) % $themeList.Count; $Theme = $themeList[$tIdx] }
+                }
+                continue
+            }
+            if ($vk -eq 32 -or $vk -eq 13) {
+                switch ($rows[$cursor].Key) {
+                    "debloat"   { $optDebloat   = -not $optDebloat }
+                    "privacy"   { $optPrivacy   = -not $optPrivacy }
+                    "hardening" { $optHardening = -not $optHardening }
+                    "desktop"   { $optDesktop   = -not $optDesktop }
+                    "deepdisk"  { $optDeepDisk  = -not $optDeepDisk }
+                    "shell"     { $ShellMode    = if ($ShellMode -eq "replace") { "overlay" } else { "replace" } }
+                    "browser"   { $bIdx = ($bIdx + 1) % $browserList.Count; $Browser = $browserList[$bIdx] }
+                    "theme"     { $tIdx = ($tIdx + 1) % $themeList.Count; $Theme = $themeList[$tIdx] }
+                    "obuntulin" { $optObuntuLin = -not $optObuntuLin }
+                    "purgewsl"  { $optPurgeWsl  = -not $optPurgeWsl }
+                    "packages"  { $optPackages  = -not $optPackages }
+                    "tailscale" { $optTailscale = -not $optTailscale }
+                    "ollama"    { $optOllama    = -not $optOllama }
+                }
+                continue
+            }
+            if ($ch -eq 'g') {
+                if ($RustExe) { & $RustExe setup --gui; return }
+                Write-Warning "Native GUI binary not found; staying in TUI."
+                continue
+            }
+            if ($ch -eq 'u') {
+                if ($RustExe) { & $RustExe audit } else { Write-Host "Run with -Audit" }
+                Read-Host "Press Enter to return to TUI" | Out-Null
+                continue
+            }
+            if ($ch -eq 'r') {
+                if ($RustExe) { & $RustExe shell restore } else { Restore-ObuntuShellOnly }
+                return
+            }
+            if ($ch -eq 'd') { $DryRun = $true; break }
+            if ($ch -eq 'a') { break }
+            if ($ch -eq 'q' -or $vk -eq 27) { Write-Host "Cancelled."; return }
+        } else {
+            $ans = Read-Host "Toggle 1-13, [g] Native GUI App, [a] Apply, [d] Dry-run, [r] Restore Explorer, or [q] Quit"
+            switch ($ans.ToLowerInvariant()) {
+                "1"  { $optDebloat   = -not $optDebloat }
+                "2"  { $optPrivacy   = -not $optPrivacy }
+                "3"  { $optHardening = -not $optHardening }
+                "4"  { $optDesktop   = -not $optDesktop }
+                "5"  { $optDeepDisk  = -not $optDeepDisk }
+                "6"  { $ShellMode    = if ($ShellMode -eq "replace") { "overlay" } else { "replace" } }
+                "7"  { $bIdx = ($bIdx + 1) % $browserList.Count; $Browser = $browserList[$bIdx] }
+                "8"  { $tIdx = ($tIdx + 1) % $themeList.Count; $Theme = $themeList[$tIdx] }
+                "9"  { $optObuntuLin = -not $optObuntuLin }
+                "10" { $optPurgeWsl  = -not $optPurgeWsl }
+                "11" { $optPackages  = -not $optPackages }
+                "12" { $optTailscale = -not $optTailscale }
+                "13" { $optOllama    = -not $optOllama }
+                "g"  { if ($RustExe) { & $RustExe setup --gui; return } }
+                "r"  { if ($RustExe) { & $RustExe shell restore } else { Restore-ObuntuShellOnly }; return }
+                "d"  { $DryRun = $true; break }
+                "a"  { break }
+                ""   { break }
+                "q"  { Write-Host "Cancelled."; return }
+            }
+            if ($ans -in @("a", "A", "d", "D", "")) { break }
+        }
     }
+}
+
+# Delegate directly to the native Rust orchestrator when available (fastest & most complete path)
+if ($RustExe -and -not $optPackages) {
+    $applyArgs = @("apply", "--profile", $Profile, "--shell", $(if ($optDesktop) { $ShellMode } else { "overlay" }), "--theme", $Theme, "--browser", $Browser)
+    if ($optDeepDisk)  { $applyArgs += @("--winsxs", "--compact-os", "--no-hiberfil", "--cap-pagefile") }
+    if ($KeepXbox)     { $applyArgs += "--keep-xbox" }
+    if ($KeepOneDrive) { $applyArgs += "--keep-onedrive" }
+    if ($optObuntuLin) { $applyArgs += "--with-linux" }
+    if ($optPurgeWsl)  { $applyArgs += "--purge-wsl" }
+    if ($DryRun)       { $applyArgs += "--dry-run" }
+    & $RustExe @applyArgs
+    exit $LASTEXITCODE
 }
 
 $isAdmin = Test-IsAdmin

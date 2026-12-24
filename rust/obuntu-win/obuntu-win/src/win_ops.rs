@@ -1105,11 +1105,14 @@ pub struct SlimOptions {
     pub slim_services: bool,
     pub strip_visual_ntfs: bool,
     pub remove_capabilities: bool,
+    pub remove_optional_features: bool,
+    pub purge_oem_appx: bool,
     pub clean_caches: bool,
     pub winsxs_cleanup: bool,
     pub compact_os: bool,
     pub disable_hiberfil: bool,
     pub cap_pagefile_mb: Option<u32>,
+    pub cap_vss_pct: Option<u32>,
     pub create_snapshot: bool,
 }
 
@@ -1121,11 +1124,14 @@ impl Default for SlimOptions {
             slim_services: true,
             strip_visual_ntfs: true,
             remove_capabilities: true,
+            remove_optional_features: true,
+            purge_oem_appx: true,
             clean_caches: true,
             winsxs_cleanup: false,
             compact_os: false,
             disable_hiberfil: false,
             cap_pagefile_mb: None,
+            cap_vss_pct: Some(2),
             create_snapshot: true,
         }
     }
@@ -1139,12 +1145,15 @@ pub struct SlimReport {
     pub oem_services_targeted: usize,
     pub deep_services_targeted: usize,
     pub capabilities_targeted: usize,
+    pub optional_features_targeted: usize,
+    pub oem_appx_patterns_targeted: usize,
     pub caches_files_removed: usize,
     pub caches_mb_reclaimed: u64,
     pub winsxs_ran: bool,
     pub compact_os_ran: bool,
     pub hiberfil_disabled: bool,
     pub pagefile_capped_mb: Option<u32>,
+    pub vss_capped_pct: Option<u32>,
     pub trimmed_processes: usize,
     pub before: SystemFootprint,
     pub after: SystemFootprint,
@@ -1374,17 +1383,122 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 7. Deep safe disk cache & temp sweep (unlocked files > 1h old)
+    // 6b. Remove payload of unused non-security Windows Optional Features (-Remove strips WinSxS payload)
+    let opt_feat_count = svcs.safe_optional_features_remove.len();
+    if opts.remove_optional_features && opt_feat_count > 0 {
+        if dry_run {
+            println!(
+                "[dry-run] [slim] Would disable & remove payload (-Remove) for {opt_feat_count} unused optional features (XPS, WorkFolders, WMP, SMB1, IE11, Recall, SearchEngine)"
+            );
+        } else {
+            let lit = svcs
+                .safe_optional_features_remove
+                .iter()
+                .map(|f| format!("'{}'", f.replace('\'', "")))
+                .collect::<Vec<_>>()
+                .join(",");
+            let ps = format!(
+                "$feats = @({lit}); foreach ($f in $feats) {{ \
+                   $st = Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue; \
+                   if ($st -and $st.State -eq 'Enabled') {{ Disable-WindowsOptionalFeature -Online -FeatureName $f -Remove -NoRestart -ErrorAction SilentlyContinue | Out-Null }} \
+                 }}"
+            );
+            let _ = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .output();
+            println!("[slim] Removed payloads for {opt_feat_count} unused Windows Optional Features.");
+        }
+    }
+
+    // 6c. Sweep OEM consumer bloatware AppX packages (strictly filtered against protected_never_remove)
+    let oem_appx_count = svcs.oem_bloat_appx_patterns.len();
+    if opts.purge_oem_appx && oem_appx_count > 0 {
+        if dry_run {
+            println!(
+                "[dry-run] [slim] Would uninstall OEM consumer bloatware AppX matching {oem_appx_count} patterns (GPU/Audio/Security packages protected)"
+            );
+        } else if let Ok(appx) = BloatAppxManifest::embedded() {
+            let safe_pats: Vec<String> = svcs
+                .oem_bloat_appx_patterns
+                .iter()
+                .filter(|p| !appx.is_protected(p))
+                .map(|p| format!("'{}'", p.replace('\'', "")))
+                .collect();
+            let prot_lits: Vec<String> = appx
+                .protected_never_remove
+                .iter()
+                .map(|p| format!("'{}'", p.replace('\'', "")))
+                .collect();
+            let ps = format!(
+                "$pats = @({}); $prot = @({}); \
+                 foreach ($p in (Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)) {{ \
+                   $n = $p.Name; \
+                   $hit = $false; foreach ($pat in $pats) {{ if ($n -like ('*' + $pat + '*')) {{ $hit = $true; break }} }}; \
+                   if (-not $hit) {{ continue }}; \
+                   $isProt = $false; foreach ($g in $prot) {{ if ($n -like ('*' + $g + '*')) {{ $isProt = $true; break }} }}; \
+                   if ($isProt) {{ continue }}; \
+                   Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue; \
+                   Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue; \
+                 }}",
+                safe_pats.join(","),
+                prot_lits.join(",")
+            );
+            let _ = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .output();
+            println!("[slim] Swept OEM consumer bloatware AppX ({oem_appx_count} patterns, protected guard active).");
+        }
+    }
+
+    // 7. Deep safe disk cache, Delivery Optimization cache, stale CBS logs & temp sweep (unlocked > 1h)
     let (caches_files_removed, caches_mb_reclaimed) = if opts.clean_caches {
         let (f, mb) = clean_disk_caches_with_age(3600, dry_run);
+        if !dry_run {
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "Delete-DeliveryOptimizationCache -Force -ErrorAction SilentlyContinue | Out-Null; \
+                     Get-ChildItem 'C:\\Windows\\Logs\\CBS\\*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-24) } | Remove-Item -Force -ErrorAction SilentlyContinue",
+                ])
+                .output();
+        }
         println!(
-            "[slim] Disk cache sweep: {} {f} files (~{mb} MB reclaimed).",
+            "[slim] Disk cache sweep: {} {f} files (~{mb} MB reclaimed) + Delivery Optimization / stale CBS logs.",
             if dry_run { "would remove" } else { "removed" }
         );
         (f, mb)
     } else {
         (0, 0)
     };
+
+    // 7b. Cap Volume Shadow Copy storage to 2% (prevents multi-GB shadow bloat while keeping restore possible)
+    let mut vss_capped_pct = None;
+    if let Some(pct) = opts.cap_vss_pct {
+        let pct_clamped = pct.clamp(1, 10);
+        if dry_run {
+            println!("[dry-run] [slim] Would cap Volume Shadow Copy storage on C: to {pct_clamped}% (vssadmin resize shadowstorage)");
+            vss_capped_pct = Some(pct_clamped);
+        } else {
+            let ok = Command::new("vssadmin.exe")
+                .args([
+                    "resize",
+                    "shadowstorage",
+                    "/for=C:",
+                    "/on=C:",
+                    &format!("/maxsize={pct_clamped}%"),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                vss_capped_pct = Some(pct_clamped);
+                println!("[slim] Capped Volume Shadow Copy storage on C: to {pct_clamped}%.");
+            }
+        }
+    }
 
     // 8. Official Microsoft CompactOS transparent Windows binary compression (saves 2-4 GB)
     let mut compact_os_ran = false;
@@ -1474,12 +1588,15 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         oem_services_targeted: oem_svcs.len(),
         deep_services_targeted: deep_svcs.len(),
         capabilities_targeted: cap_count,
+        optional_features_targeted: opt_feat_count,
+        oem_appx_patterns_targeted: oem_appx_count,
         caches_files_removed,
         caches_mb_reclaimed,
         winsxs_ran,
         compact_os_ran,
         hiberfil_disabled,
         pagefile_capped_mb,
+        vss_capped_pct,
         trimmed_processes,
         before,
         after,
