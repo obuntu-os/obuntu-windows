@@ -918,3 +918,71 @@ There is 1 interface on the system:
         .iter()
         .any(|p| p.name == "DisableOneSettingsDownloads"));
 }
+
+#[test]
+fn phase4_startup_eventlog_gamma_netstat_and_dupe_finder_work() {
+    use crate::win_utils::{
+        build_kelvin_gamma_ramp, decode_startup_approved, encode_startup_approved,
+        find_duplicate_files, format_ipv4_nbo, is_bloat_startup, is_protected_startup,
+        parse_wevtutil_xml, tcp_state_label,
+    };
+
+    // 1. Startup protection & StartupApproved binary encoding
+    assert!(is_protected_startup("SecurityHealth", r"C:\Windows\system32\SecurityHealthSystray.exe"));
+    assert!(!is_bloat_startup("SecurityHealth", r"C:\Windows\system32\SecurityHealthSystray.exe"));
+    assert!(is_bloat_startup("OneDrive", r"C:\Users\Me\OneDrive.exe /background"));
+    assert!(decode_startup_approved(&encode_startup_approved(true)));
+    assert!(!decode_startup_approved(&encode_startup_approved(false)));
+
+    // 2. Fast Event Log XML parser
+    let sample_xml = r#"
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
+  <System>
+    <Provider Name='Service Control Manager'/>
+    <EventID>7034</EventID>
+    <Level>2</Level>
+    <TimeCreated SystemTime='2026-12-24T18:00:00.123Z'/>
+    <Channel>System</Channel>
+  </System>
+  <EventData>
+    <Data Name='param1'>Print Spooler</Data>
+    <Data Name='param2'>1</Data>
+  </EventData>
+</Event>"#;
+    let evs = parse_wevtutil_xml(sample_xml, "System");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].event_id, 7034);
+    assert_eq!(evs[0].level, "error");
+    assert_eq!(evs[0].provider, "Service Control Manager");
+    assert!(evs[0].message.contains("Print Spooler"));
+
+    // 3. Kelvin Night Light gamma ramp
+    let neutral = build_kelvin_gamma_ramp(6500);
+    assert_eq!(neutral[255], 65535);
+    assert_eq!(neutral[511], 65535);
+    assert_eq!(neutral[767], 65535);
+    let warm = build_kelvin_gamma_ramp(3400);
+    assert_eq!(warm[255], 65535); // Red preserved
+    assert!(warm[511] < 60000); // Green slightly warmed
+    assert!(warm[767] < 45000); // Blue strongly reduced
+
+    // 4. TCP state & IPv4 formatting
+    assert_eq!(tcp_state_label(2), "LISTEN");
+    assert_eq!(tcp_state_label(5), "ESTABLISHED");
+    assert_eq!(format_ipv4_nbo(u32::from_ne_bytes([127, 0, 0, 1])), "127.0.0.1");
+
+    // 5. 3-stage SSE4.2 CRC32C duplicate finder
+    let tmp = std::env::temp_dir().join(format!("obuntu-dupe-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let payload = vec![0x5Au8; 8192];
+    let diff = vec![0xA5u8; 8192];
+    std::fs::write(tmp.join("a.bin"), &payload).unwrap();
+    std::fs::write(tmp.join("b.bin"), &payload).unwrap();
+    std::fs::write(tmp.join("c.bin"), &diff).unwrap();
+    let dupes = find_duplicate_files(&tmp, 1024, 10);
+    assert_eq!(dupes.len(), 1);
+    assert_eq!(dupes[0].files.len(), 2);
+    assert_eq!(dupes[0].wasted_bytes, 8192);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

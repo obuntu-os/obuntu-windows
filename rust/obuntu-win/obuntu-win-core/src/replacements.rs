@@ -58,11 +58,20 @@ pub const REPLACED_COMPONENTS: &[ReplacedComponent] = &[
     ReplacedComponent {
         id: "windows-taskmgr-osd",
         windows_component: "WinUI Task Manager, WpnService Action Center & PrintSpooler idle residency",
-        obuntu_replacement: "obuntu-win-shell --perf/--osd + obuntu-win procs + obuntu-win print on|off",
+        obuntu_replacement: "obuntu-win-shell --perf/--osd + obuntu-win procs/startup/service + obuntu-win print on|off",
         kill_processes: &["ShellExperienceHost"],
         remove_appx: &[],
         remove_capabilities: &[],
         disable_services: &["WpnService", "Spooler"],
+    },
+    ReplacedComponent {
+        id: "windows-mmc-utilities",
+        windows_component: "MMC Event Viewer (eventvwr.msc), Resource Monitor (resmon.exe), cleanmgr/Storage Sense, Services MMC & Settings Display/Audio",
+        obuntu_replacement: "obuntu-win logs/netstat/storage/service/display/sys (sub-2ms JSON backends for real Quickshell .qml)",
+        kill_processes: &[],
+        remove_appx: &[],
+        remove_capabilities: &[],
+        disable_services: &["DisplayEnhancementService"],
     },
     ReplacedComponent {
         id: "windows-calculator",
