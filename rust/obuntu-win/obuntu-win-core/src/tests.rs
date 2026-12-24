@@ -1356,3 +1356,37 @@ Git                          Git.Git                      2.47.0    2.47.1    wi
     let line = encode_line(&WmCommand::HotReload).expect("encode hotreload");
     assert_eq!(decode_line::<WmCommand>(&line).expect("decode"), WmCommand::HotReload);
 }
+
+#[test]
+fn phase8_super_hotkeys_extended_ipc_and_110_plus_qml_shims() {
+    assert!(
+        crate::linux_compat::NATIVE_LINUX_SHIMS.len() >= 110,
+        "expected >=110 native zero-VM Obuntu shims, got {}",
+        crate::linux_compat::NATIVE_LINUX_SHIMS.len()
+    );
+    let parsed_menu: serde_json::Value =
+        serde_json::from_str(crate::linux_compat::EMBEDDED_OBUNTU_MENU_JSON)
+            .expect("embedded obuntu-menu.json must be valid JSON");
+    assert!(parsed_menu.get("menus").and_then(|v| v.as_object()).is_some());
+
+    for cmd in [
+        WmCommand::MinimizeWindow { hwnd: Some(0x1234) },
+        WmCommand::MinimizeWindow { hwnd: None },
+        WmCommand::RestoreLastMinimized,
+        WmCommand::ToggleFullscreen,
+        WmCommand::CloseActive,
+        WmCommand::SetLayout { mode: LayoutMode::Floating },
+        WmCommand::SwitchWorkspaceRelative { delta: 1 },
+    ] {
+        let wire = encode_line(&cmd).expect("encode wm cmd");
+        let dec: WmCommand = decode_line(&wire).expect("decode wm cmd");
+        assert_eq!(dec, cmd);
+    }
+
+    // Security & OS safety: Win+L and Ctrl+Alt+Del must NEVER be intercepted
+    assert_eq!(crate::hotkeys::match_super_hotkey(b'L' as u32, false, false, false), None);
+    assert_eq!(
+        crate::hotkeys::match_super_hotkey(crate::hotkeys::VK_DELETE, false, true, true),
+        None
+    );
+}

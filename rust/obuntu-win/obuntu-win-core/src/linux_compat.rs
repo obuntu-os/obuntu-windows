@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 
 pub const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 
+/// Canonical Obuntu unified command menu (`obuntu-menu.json`) embedded verbatim from `obuntu-os/obuntu`.
+pub const EMBEDDED_OBUNTU_MENU_JSON: &str =
+    include_str!("../../../../upstream/menu/obuntu-menu.json");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArEntry {
     pub name: String,
@@ -333,4 +337,44 @@ pub const NATIVE_LINUX_SHIMS: &[(&str, &str)] = &[
     ("cliphist", "cliphist"),
     ("pactl", "pactl"),
     ("powerprofilesctl", "powerprofilesctl"),
+    ("obuntu-ai", "obuntu-ai"),
+    ("obuntu-ai-usage", "obuntu-ai-usage"),
+    ("obuntu-ai-setup", "obuntu-ai-setup"),
+    ("obuntu-ai-accounts", "obuntu-ai-accounts"),
+    ("obuntu-ai-signin", "obuntu-ai-signin"),
+    ("obuntu-ai-studio", "obuntu-ai-studio"),
+    ("obuntu-agent-layer", "obuntu-agent-layer"),
+    ("obuntu-setup", "obuntu-setup"),
+    ("obuntu-quick-actions", "obuntu-quick-actions"),
+    ("obuntu-awake", "obuntu-awake"),
+    ("obuntu-toggle", "obuntu-toggle"),
+    ("obuntu-clipboard", "obuntu-clipboard"),
+    ("obuntu-hotkeys", "obuntu-hotkeys"),
+    ("obuntu-icons", "obuntu-icons"),
+    ("obuntu-heavy", "obuntu-heavy"),
+    ("obuntu-computer-esc", "obuntu-computer-esc"),
+    ("obuntu-default-apps", "obuntu-default-apps"),
+    ("obuntu-lockwatch", "obuntu-lockwatch"),
+    ("obuntu-restart", "obuntu-restart"),
+    ("obuntu-power", "obuntu-power"),
+    ("obuntu-update", "obuntu-update"),
+    ("obuntu-diag", "obuntu-diag"),
+    ("obuntu-zoom", "obuntu-zoom"),
+    ("obuntu-dictate", "obuntu-dictate"),
+    ("obuntu-voice", "obuntu-voice"),
+    ("obuntu-voice-models", "obuntu-voice-models"),
+    ("obuntu-voice-profiles", "obuntu-voice-profiles"),
+    ("obuntu-phone", "obuntu-phone"),
+    ("obuntu-share-picker", "obuntu-share-picker"),
+    ("obuntu-mic-level", "obuntu-mic-level"),
+    ("obuntu-spacedock", "obuntu-spacedock"),
+    ("obuntu-winapp", "obuntu-winapp"),
+    ("obuntu-desktop", "obuntu-desktop"),
+    ("obuntu-appgrid", "obuntu-appgrid"),
+    ("obuntu-enterprise", "obuntu-enterprise"),
+    ("obuntu-form", "obuntu-form"),
+    ("obuntu-project", "obuntu-project"),
+    ("obuntu-remote", "obuntu-remote"),
+    ("obuntu-trivy", "obuntu-trivy"),
+    ("hyprlock", "hyprlock"),
 ];

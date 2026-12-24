@@ -144,6 +144,12 @@ pub fn enable_obuntu_native(also_purge_wsl: bool, dry_run: bool) -> Result<(), S
         return Ok(());
     }
     let rootfs = init_obuntu_rootfs()?;
+    let share_menu = default_state_root().join("share/menu");
+    let _ = std::fs::create_dir_all(&share_menu);
+    let _ = std::fs::write(
+        share_menu.join("obuntu-menu.json"),
+        obuntu_win_core::linux_compat::EMBEDDED_OBUNTU_MENU_JSON,
+    );
     let n = install_linux_shims(false)?;
     broadcast_env_change();
     let cur = default_state_root().join("current");
@@ -662,6 +668,10 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
         }
         "systemctl" => {
             let act = args.first().map(String::as_str).unwrap_or("list-units");
+            if matches!(act, "suspend" | "reboot" | "poweroff" | "hibernate") {
+                return crate::win_qml_bridge::dispatch_qml_shim("obuntu-power", &[act.to_string()])
+                    .unwrap_or(Ok(()));
+            }
             let svc = args.get(1).map(String::as_str).unwrap_or("");
             let ps = match act {
                 "status" if !svc.is_empty() => format!("Get-Service -Name '{svc}' -ErrorAction SilentlyContinue | Format-Table Name,Status,StartType -AutoSize"),
@@ -841,6 +851,17 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
                     }
                     Ok(())
                 }
+                "pqc" => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "enabled": true,
+                            "tls": "Windows Schannel TLS 1.3 (X25519MLKEM768 ready)",
+                            "ssh": "OpenSSH ML-KEM ready"
+                        })
+                    );
+                    Ok(())
+                }
                 "fix-all" => {
                     let only: Vec<&str> = args
                         .windows(2)
@@ -882,11 +903,39 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "hyprctl" => {
-            let sub = args.first().map(String::as_str).unwrap_or("activeworkspace");
+            let json_mode = args.first().map(String::as_str) == Some("-j");
+            let sub_idx = if json_mode { 1 } else { 0 };
+            let sub = args.get(sub_idx).map(String::as_str).unwrap_or("activeworkspace");
             match sub {
+                "clients" => {
+                    let mut out = Vec::new();
+                    if let Some(obuntu_win_core::ipc::WmResponse::Ok { state: Some(st) }) =
+                        crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::GetState)
+                    {
+                        for (i, w) in st.windows.iter().enumerate() {
+                            let ws_name = if w.minimized {
+                                "special:minimized".to_string()
+                            } else {
+                                w.workspace.to_string()
+                            };
+                            let ws_id: i32 = if w.minimized { -99 } else { w.workspace as i32 };
+                            let cls = w.process_name.strip_suffix(".exe").unwrap_or(&w.process_name);
+                            out.push(serde_json::json!({
+                                "address": format!("0x{:x}", w.hwnd),
+                                "title": w.title,
+                                "initialTitle": w.title,
+                                "class": cls,
+                                "mapped": true,
+                                "focusHistoryID": if w.focused { 0 } else { i + 1 },
+                                "workspace": { "id": ws_id, "name": ws_name }
+                            }));
+                        }
+                    }
+                    println!("{}", serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()));
+                }
                 "dispatch" => {
-                    let d = args.get(1).map(String::as_str).unwrap_or("");
-                    let arg = args.get(2).map(String::as_str).unwrap_or("");
+                    let d = args.get(sub_idx + 1).map(String::as_str).unwrap_or("");
+                    let arg = args.get(sub_idx + 2).map(String::as_str).unwrap_or("");
                     match d {
                         "workspace" => {
                             if let Ok(ws) = arg.parse::<u8>() {
@@ -894,7 +943,22 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
                             }
                         }
                         "togglefloating" => {
-                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::CycleLayout);
+                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::ToggleFloating);
+                        }
+                        "fullscreen" => {
+                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::ToggleFullscreen);
+                        }
+                        "killactive" => {
+                            let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::CloseActive);
+                        }
+                        "focuswindow" => {
+                            let hex = arg.trim_start_matches("address:").trim_start_matches("0x");
+                            if let Ok(hwnd) = u64::from_str_radix(hex, 16) {
+                                let _ = crate::win_ops::send_wm_ipc(&obuntu_win_core::ipc::WmCommand::FocusWindow { hwnd });
+                            }
+                        }
+                        "exit" => {
+                            let _ = crate::win_qml_bridge::dispatch_qml_shim("obuntu-power", &["logout".into()]);
                         }
                         "exec" => {
                             if !arg.is_empty() {

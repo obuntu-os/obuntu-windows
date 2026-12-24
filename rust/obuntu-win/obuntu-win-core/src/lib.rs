@@ -9,6 +9,7 @@ pub mod browsers;
 pub mod driver_prune;
 pub mod flea_compat;
 pub mod footprint;
+pub mod hotkeys;
 pub mod ipc;
 pub mod launcher;
 pub mod layout;
