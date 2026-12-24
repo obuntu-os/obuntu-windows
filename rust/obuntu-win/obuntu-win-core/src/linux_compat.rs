@@ -19,6 +19,65 @@ pub const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 pub const EMBEDDED_OBUNTU_MENU_JSON: &str =
     include_str!("../../../../upstream/menu/obuntu-menu.json");
 
+/// Renders the Obuntu unified command menu (`obuntu-menu.json`) enriched with native Windows Tools
+/// (Control Panel, Windows Defender Firewall, Windows Settings, Device Manager, Task Manager, Services, etc.)
+/// so users keep full access to Windows administration inside the unmodified Obuntu QML `MenuOverlay.qml`.
+pub fn render_windows_obuntu_menu_json() -> String {
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(EMBEDDED_OBUNTU_MENU_JSON) else {
+        return EMBEDDED_OBUNTU_MENU_JSON.to_string();
+    };
+    if let Some(aliases) = doc.get_mut("aliases").and_then(|v| v.as_object_mut()) {
+        aliases.insert("windows".into(), serde_json::json!("windows.tools"));
+        aliases.insert("control".into(), serde_json::json!("windows.tools"));
+        aliases.insert("firewall".into(), serde_json::json!("windows.tools"));
+    }
+    if let Some(menus) = doc.get_mut("menus").and_then(|v| v.as_object_mut()) {
+        menus.insert(
+            "windows.tools".into(),
+            serde_json::json!({
+                "title": "Windows Tools",
+                "parent": "system.menu",
+                "items": [
+                    { "id": "win_control",  "icon": "󰒓", "label": "Control Panel",              "action": "obuntu-win-tool control" },
+                    { "id": "win_fw_adv",   "icon": "󰒃", "label": "Windows Defender Firewall",  "action": "obuntu-win-tool firewall" },
+                    { "id": "win_fw_cpl",   "icon": "󰒃", "label": "Firewall Settings (Control Panel)", "action": "obuntu-win-tool firewall-cpl" },
+                    { "id": "win_settings", "icon": "󰒓", "label": "Windows Settings",           "action": "obuntu-win-tool settings" },
+                    { "id": "win_security", "icon": "󰒃", "label": "Windows Security",           "action": "obuntu-win-tool security" },
+                    { "id": "win_taskmgr",  "icon": "󰍛", "label": "Task Manager",               "action": "obuntu-win-tool taskmgr" },
+                    { "id": "win_devmgmt",  "icon": "󰍹", "label": "Device Manager",             "action": "obuntu-win-tool devmgmt" },
+                    { "id": "win_services", "icon": "󰒋", "label": "Services",                   "action": "obuntu-win-tool services" },
+                    { "id": "win_ncpa",     "icon": "󰖩", "label": "Network Connections",        "action": "obuntu-win-tool ncpa" },
+                    { "id": "win_diskmgmt", "icon": "󰋊", "label": "Disk Management",            "action": "obuntu-win-tool diskmgmt" },
+                    { "id": "win_appwiz",   "icon": "󰏓", "label": "Programs and Features",      "action": "obuntu-win-tool appwiz" },
+                    { "id": "win_mmsys",    "icon": "󰕾", "label": "Sound Control Panel",        "action": "obuntu-win-tool mmsys" },
+                    { "id": "win_sysdm",    "icon": "󰍹", "label": "System Properties",          "action": "obuntu-win-tool sysdm" },
+                    { "id": "win_eventvwr", "icon": "󰈙", "label": "Event Viewer",               "action": "obuntu-win-tool eventvwr" },
+                    { "id": "win_regedit",  "icon": "󰌋", "label": "Registry Editor",            "action": "obuntu-win-tool regedit" },
+                    { "id": "win_update",   "icon": "󰚰", "label": "Windows Update",             "action": "obuntu-win-tool update" }
+                ]
+            }),
+        );
+        if let Some(items) = menus
+            .get_mut("system.menu")
+            .and_then(|m| m.get_mut("items"))
+            .and_then(|v| v.as_array_mut())
+        {
+            if !items.iter().any(|it| it.get("id").and_then(|v| v.as_str()) == Some("windows_tools")) {
+                items.insert(
+                    0,
+                    serde_json::json!({
+                        "id": "windows_tools",
+                        "icon": "󰖳",
+                        "label": "Windows tools (Control Panel, Firewall, Settings)",
+                        "submenu": "windows.tools"
+                    }),
+                );
+            }
+        }
+    }
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| EMBEDDED_OBUNTU_MENU_JSON.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArEntry {
     pub name: String,
@@ -376,5 +435,11 @@ pub const NATIVE_LINUX_SHIMS: &[(&str, &str)] = &[
     ("obuntu-project", "obuntu-project"),
     ("obuntu-remote", "obuntu-remote"),
     ("obuntu-trivy", "obuntu-trivy"),
+    ("obuntu-pkg", "obuntu-pkg"),
+    ("obuntu-install-item", "obuntu-install-item"),
+    ("obuntu-apps-setup", "obuntu-apps-setup"),
+    ("obuntu-deb-install", "obuntu-deb-install"),
+    ("obuntu-webapp", "obuntu-webapp"),
+    ("obuntu-win-tool", "obuntu-win-tool"),
     ("hyprlock", "hyprlock"),
 ];

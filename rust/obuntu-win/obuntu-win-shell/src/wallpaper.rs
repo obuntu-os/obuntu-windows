@@ -12,22 +12,25 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, HBITMAP,
     HDC, PAINTSTRUCT, SRCCOPY,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, HWND_BOTTOM, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    WINDOWPOS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, GetWindow,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, GW_HWNDNEXT, HWND_BOTTOM, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 const TIMER_WALLPAPER_CHECK: usize = 81;
@@ -216,15 +219,17 @@ unsafe extern "system" fn wp_wnd_proc(
                 if changed {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                if !GetWindow(hwnd, GW_HWNDNEXT).is_null() {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
             0
         }
@@ -256,14 +261,39 @@ unsafe extern "system" fn wp_wnd_proc(
             1
         }
         WM_RBUTTONUP => {
-            // Right-clicking anywhere on the empty desktop opens Obuntu's real DesktopMenu.qml (Theme, Wallpaper, Display, Dock, Settings)
-            let bin = default_state_root().join("bin");
-            let qs = bin.join("qs.exe");
-            if qs.is_file() {
-                let _ = Command::new(qs)
-                    .args(["ipc", "call", "shell", "desktopMenu"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+            // 0ms direct named-pipe call to open Obuntu's real DesktopMenu.qml right at the cursor (zero subprocess!)
+            let pipe_w = to_wide(r"\\.\pipe\obuntu-qs-ipc");
+            let h = CreateFileW(
+                pipe_w.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            let mut sent = false;
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let msg_bytes = b"{\"target\":\"shell\",\"fn\":\"desktopMenu\",\"args\":[\"cursor\"]}\n";
+                let mut written = 0u32;
+                sent = WriteFile(
+                    h,
+                    msg_bytes.as_ptr(),
+                    msg_bytes.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                ) != 0;
+                CloseHandle(h);
+            }
+            if !sent {
+                let bin = default_state_root().join("bin");
+                let qs = bin.join("qs.exe");
+                if qs.is_file() {
+                    let _ = Command::new(qs)
+                        .args(["ipc", "call", "shell", "desktopMenu", "cursor"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
             }
             0
         }
@@ -347,7 +377,7 @@ pub fn run_wallpaper() -> Result<(), String> {
             SWP_NOACTIVATE,
         );
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, TIMER_WALLPAPER_CHECK, 1500, None);
+        SetTimer(hwnd, TIMER_WALLPAPER_CHECK, 5000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

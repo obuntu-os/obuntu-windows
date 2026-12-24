@@ -1415,4 +1415,15 @@ fn phase8_super_hotkeys_extended_ipc_and_110_plus_qml_shims() {
         crate::hotkeys::match_super_hotkey(crate::hotkeys::VK_DELETE, false, true, true),
         None
     );
+
+    // Enriched Windows Tools menu (Control Panel, Windows Defender Firewall, Windows Settings) + App Store shims
+    let win_menu_str = crate::linux_compat::render_windows_obuntu_menu_json();
+    let win_menu: serde_json::Value =
+        serde_json::from_str(&win_menu_str).expect("rendered windows obuntu-menu.json must be valid JSON");
+    assert!(win_menu["menus"]["windows.tools"]["items"].as_array().map(|a| a.len()).unwrap_or(0) >= 15);
+    assert!(win_menu_str.contains("Control Panel"));
+    assert!(win_menu_str.contains("Windows Defender Firewall"));
+    assert!(crate::linux_compat::NATIVE_LINUX_SHIMS.iter().any(|&(s, _)| s == "obuntu-install-item"));
+    assert!(crate::linux_compat::NATIVE_LINUX_SHIMS.iter().any(|&(s, _)| s == "obuntu-pkg"));
+    assert!(crate::linux_compat::NATIVE_LINUX_SHIMS.iter().any(|&(s, _)| s == "obuntu-win-tool"));
 }

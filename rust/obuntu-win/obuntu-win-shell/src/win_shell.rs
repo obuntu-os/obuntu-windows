@@ -2576,11 +2576,9 @@ fn seed_quickshell_runtime_files() {
     let share_menu = default_state_root().join("share/menu");
     let _ = std::fs::create_dir_all(&share_menu);
     let menu_path = share_menu.join("obuntu-menu.json");
-    if !menu_path.is_file() {
-        let _ = std::fs::write(
-            &menu_path,
-            obuntu_win_core::linux_compat::EMBEDDED_OBUNTU_MENU_JSON,
-        );
+    let menu_json = obuntu_win_core::linux_compat::render_windows_obuntu_menu_json();
+    if std::fs::read_to_string(&menu_path).ok().as_deref() != Some(menu_json.as_str()) {
+        let _ = std::fs::write(&menu_path, &menu_json);
     }
     let run_dir = default_state_root().join("run");
     let _ = std::fs::create_dir_all(&run_dir);

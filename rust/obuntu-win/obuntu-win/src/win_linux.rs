@@ -148,7 +148,7 @@ pub fn enable_obuntu_native(also_purge_wsl: bool, dry_run: bool) -> Result<(), S
     let _ = std::fs::create_dir_all(&share_menu);
     let _ = std::fs::write(
         share_menu.join("obuntu-menu.json"),
-        obuntu_win_core::linux_compat::EMBEDDED_OBUNTU_MENU_JSON,
+        obuntu_win_core::linux_compat::render_windows_obuntu_menu_json(),
     );
     let n = install_linux_shims(false)?;
     broadcast_env_change();
@@ -468,6 +468,14 @@ pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
     }
 
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir linux-bin: {e}"))?;
+    // Keep canonical Obuntu Menu + Windows Tools JSON refreshed for Quickshell MenuOverlay.qml
+    let share_menu = default_state_root().join("share/menu");
+    let _ = std::fs::create_dir_all(&share_menu);
+    let menu_json = obuntu_win_core::linux_compat::render_windows_obuntu_menu_json();
+    let menu_path = share_menu.join("obuntu-menu.json");
+    if std::fs::read_to_string(&menu_path).ok().as_deref() != Some(menu_json.as_str()) {
+        let _ = std::fs::write(&menu_path, &menu_json);
+    }
     let exe_posix = exe_str.replace('\\', "/");
     let mut count = 0usize;
     for &(shim, target) in NATIVE_LINUX_SHIMS {

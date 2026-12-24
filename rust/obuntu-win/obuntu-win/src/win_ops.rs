@@ -2613,6 +2613,26 @@ pub fn launch_elevated_uac(args: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn shell_execute_open(file: &str, params: Option<&str>) -> Result<(), String> {
+    let verb = to_wide("open");
+    let f_w = to_wide(file);
+    let p_w = params.map(to_wide);
+    let h = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            f_w.as_ptr(),
+            p_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if (h as usize) <= 32 {
+        return Err(format!("ShellExecuteW('{file}') failed ({})", h as usize));
+    }
+    Ok(())
+}
+
 pub fn smart_open(target: &str) -> Result<(), String> {
     let t = target.trim();
     let cur_dir = default_state_root().join("current");
@@ -2670,12 +2690,8 @@ pub fn smart_open(target: &str) -> Result<(), String> {
         }
     }
 
-    // Fallback: start via cmd /c start ""
-    Command::new("cmd.exe")
-        .args(["/C", "start", "", t])
-        .spawn()
-        .map_err(|e| format!("open '{t}': {e}"))?;
-    Ok(())
+    // Direct Win32 ShellExecuteW (zero cmd.exe console flash!)
+    shell_execute_open(t, None)
 }
 
 #[derive(Debug, Clone, Serialize)]
