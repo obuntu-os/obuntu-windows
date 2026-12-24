@@ -1,7 +1,10 @@
 {
-  "upstream_repo": "obuntu-os/obuntu",
-  "upstream_ref": "master",
+  "upstream_repo": "/home/jordan/obuntu-windows",
+  "upstream_ref": "local",
+  "flea_windows_repo": "obuntu-os/flea",
+  "flea_windows_ref": "feat/windows-layer",
   "themes_count": 27,
+  "wallpapers_count": 12,
   "cli_privacy_optouts_count": 17,
   "flea_plugins": [
     "obuntu.android",

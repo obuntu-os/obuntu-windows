@@ -3,6 +3,10 @@
 #[cfg(windows)]
 mod setup_app;
 #[cfg(windows)]
+mod snip;
+#[cfg(windows)]
+mod wallpaper;
+#[cfg(windows)]
 mod win_shell;
 
 fn main() {
@@ -19,6 +23,11 @@ fn main() {
             win_shell::run_supervisor()
         } else if args.iter().any(|a| a == "--setup") {
             setup_app::run_setup_app()
+        } else if args.iter().any(|a| a == "--snip") {
+            let ram_only = args.iter().any(|a| a == "--ram-only");
+            snip::run_snip_overlay(!ram_only)
+        } else if args.iter().any(|a| a == "--wallpaper") {
+            wallpaper::run_wallpaper()
         } else if args.iter().any(|a| a == "--palette") {
             win_shell::run_palette()
         } else if args.iter().any(|a| a == "--dock") {

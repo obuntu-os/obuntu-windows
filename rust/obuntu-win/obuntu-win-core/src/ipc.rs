@@ -18,6 +18,8 @@ pub struct WindowInfo {
     pub title: String,
     pub workspace: u8,
     pub focused: bool,
+    #[serde(default)]
+    pub minimized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

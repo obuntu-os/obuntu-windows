@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DispatchMessageW,
@@ -77,6 +77,11 @@ const HK_PERF: i32 = 16;
 const HK_CLIPBOARD: i32 = 17;
 const HK_SWITCHER: i32 = 18;
 const HK_CAPTURE: i32 = 19;
+const HK_PRINT_REGION: i32 = 47;
+const HK_PRINT_FULL: i32 = 48;
+const HK_PRINT_WINDOW: i32 = 49;
+const HK_MINIMIZE: i32 = 50;
+const HK_RESTORE_MIN: i32 = 51;
 const HK_NOTES: i32 = 40;
 const HK_CHEATSHEET: i32 = 41;
 const HK_POWER: i32 = 42;
@@ -107,6 +112,7 @@ struct WmRuntime {
     theme: Theme,
     user_cfg: WmUserConfig,
     borderless_ids: HashSet<u64>,
+    minimized_ids: Vec<u64>,
     ui_thread_id: u32,
     pending_cmds: VecDeque<WmCommand>,
 }
@@ -191,6 +197,9 @@ fn is_manageable_window(hwnd: HWND, allow_cloaked: bool) -> bool {
             | "ApplicationFrameWindow"
             | "ObuntuTopBarClass"
             | "ObuntuDockClass"
+            | "ObuntuWallpaperClass"
+            | "ObuntuSnipOverlayClass"
+            | "ObuntuSetupAppClass"
             | "ObuntuPaletteClass"
             | "ObuntuPerfClass"
             | "ObuntuClipClass"
@@ -218,7 +227,7 @@ fn get_work_area_for_cfg(cfg: &WmUserConfig) -> Rect {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0);
     }
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
-    let top = rc.top.max(cfg.top_bar_height.max(28));
+    let top = rc.top.max(cfg.top_bar_height.max(24));
     let bottom = rc
         .bottom
         .min((screen_h - cfg.bottom_dock_height - 6).max(top + 240));
@@ -328,6 +337,7 @@ fn set_window_borderless(hwnd: HWND, strip: bool) {
 /// completely WITHOUT holding the lock (preventing WinEvent re-entrancy deadlocks).
 struct LayoutPlan {
     hidden_ids: Vec<u64>,
+    minimized_ids: Vec<u64>,
     active_ids: Vec<u64>,
     placements: Vec<(u64, Rect)>,
     focused: Option<u64>,
@@ -347,15 +357,45 @@ fn build_layout_plan_locked(rt: &mut WmRuntime) -> LayoutPlan {
             rt.manager.remove_window(id);
         }
     }
+    rt.minimized_ids
+        .retain(|&id| unsafe { IsWindow(id_to_hwnd(id)) != 0 });
 
     let work_area = get_work_area_for_cfg(&rt.user_cfg);
     LayoutPlan {
         hidden_ids: rt.manager.hidden_workspace_windows(),
+        minimized_ids: rt.minimized_ids.clone(),
         active_ids: rt.manager.active_workspace_windows(),
         placements: rt.manager.solve_active(work_area),
         focused: rt.manager.focused,
         theme: rt.theme.clone(),
     }
+}
+
+/// Compensates for Windows 10/11's invisible ~7px DWM resize shadow frame so tiled windows
+/// sit pixel-flush against Obuntu's exact `gaps_out=8` / `gaps_in=4` grid.
+unsafe fn adjust_for_dwm_frame(hwnd: HWND, rect: Rect) -> Rect {
+    let mut win_rc: RECT = std::mem::zeroed();
+    let mut ext_rc: RECT = std::mem::zeroed();
+    if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut win_rc) != 0
+        && DwmGetWindowAttribute(
+            hwnd,
+            windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut ext_rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        ) == 0
+    {
+        let dl = (ext_rc.left - win_rc.left).clamp(0, 16);
+        let dt = (ext_rc.top - win_rc.top).clamp(0, 16);
+        let dr = (win_rc.right - ext_rc.right).clamp(0, 16);
+        let db = (win_rc.bottom - ext_rc.bottom).clamp(0, 16);
+        return Rect::new(
+            rect.x - dl,
+            rect.y - dt,
+            rect.width + dl + dr,
+            rect.height + dt + db,
+        );
+    }
+    rect
 }
 
 fn execute_layout_plan(plan: LayoutPlan) {
@@ -364,6 +404,10 @@ fn execute_layout_plan(plan: LayoutPlan) {
     for hidden_id in &plan.hidden_ids {
         set_window_cloaked(id_to_hwnd(*hidden_id), true);
     }
+    // Keep minimized windows strictly cloaked + hidden (Obuntu `special:minimized`, zero Win95 bottom-left stub!)
+    for min_id in &plan.minimized_ids {
+        set_window_cloaked(id_to_hwnd(*min_id), true);
+    }
     for active_id in &plan.active_ids {
         set_window_cloaked(id_to_hwnd(*active_id), false);
     }
@@ -371,14 +415,26 @@ fn execute_layout_plan(plan: LayoutPlan) {
     if !plan.placements.is_empty() {
         unsafe {
             let mut hdwp = BeginDeferWindowPos(plan.placements.len() as i32);
-            for &(id, rect) in &plan.placements {
+            for &(id, raw_rect) in &plan.placements {
                 let hwnd = id_to_hwnd(id);
                 if IsIconic(hwnd) != 0 {
                     ShowWindow(hwnd, SW_RESTORE);
                 }
+                let rect = adjust_for_dwm_frame(hwnd, raw_rect);
                 if !hdwp.is_null() {
                     hdwp = DeferWindowPos(
                         hdwp,
+                        hwnd,
+                        std::ptr::null_mut(),
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if hdwp.is_null() {
+                    SetWindowPos(
                         hwnd,
                         std::ptr::null_mut(),
                         rect.x,
@@ -415,12 +471,13 @@ fn uncloak_all() {
     let (all_ids, stripped): (Vec<u64>, Vec<u64>) = {
         let Some(lock) = STATE.get() else { return };
         let Ok(mut rt) = lock.lock() else { return };
-        let all = rt
+        let mut all: Vec<u64> = rt
             .manager
             .workspaces
             .values()
             .flat_map(|l| l.iter().copied())
             .collect();
+        all.extend(rt.minimized_ids.drain(..));
         let bl: Vec<u64> = rt.borderless_ids.drain().collect();
         (all, bl)
     };
@@ -466,8 +523,20 @@ fn snapshot_locked(rt: &WmRuntime) -> WmStateSnapshot {
                     title: get_window_title(id_to_hwnd(id)),
                     workspace: ws,
                     focused: id == focused_hwnd,
+                    minimized: false,
                 });
             }
+        }
+    }
+    for &id in &rt.minimized_ids {
+        if unsafe { IsWindow(id_to_hwnd(id)) != 0 } {
+            windows.push(WindowInfo {
+                hwnd: id,
+                title: get_window_title(id_to_hwnd(id)),
+                workspace: rt.manager.active_workspace,
+                focused: false,
+                minimized: true,
+            });
         }
     }
     WmStateSnapshot {
@@ -532,10 +601,23 @@ fn launch_shell_overlay(flag: &str) {
     }
 }
 
-fn launch_capture() {
+fn launch_capture_snip() {
+    launch_shell_overlay("--snip");
+}
+
+fn launch_capture_full() {
     let exe = sibling_exe("obuntu-win.exe");
     if exe.is_file() {
-        let _ = Command::new(exe).arg("capture").spawn();
+        let _ = Command::new(exe).args(["capture", "--save-default"]).spawn();
+    }
+}
+
+fn launch_capture_window() {
+    let exe = sibling_exe("obuntu-win.exe");
+    if exe.is_file() {
+        let _ = Command::new(exe)
+            .args(["capture", "--window", "--save-default"])
+            .spawn();
     }
 }
 
@@ -559,6 +641,23 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
         if let Some(lock) = STATE.get() {
             if let Ok(mut rt) = lock.lock() {
                 add_window_with_rules(&mut rt, hwnd, hwnd_to_id(hwnd));
+            }
+        }
+    } else if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) != 0 {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (style & WS_CHILD) == 0
+            && (style & WS_CAPTION) != 0
+            && (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0
+            && !get_window_title(hwnd).trim().is_empty()
+        {
+            if let Some(lock) = STATE.get() {
+                if let Ok(mut rt) = lock.lock() {
+                    let id = hwnd_to_id(hwnd);
+                    if !rt.minimized_ids.contains(&id) {
+                        rt.minimized_ids.push(id);
+                    }
+                }
             }
         }
     }
@@ -585,13 +684,24 @@ unsafe extern "system" fn win_event_cb(
     match event {
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
             if is_manageable_window(hwnd, false) {
+                rt.minimized_ids.retain(|&x| x != id);
                 add_window_with_rules(&mut rt, hwnd, id);
                 changed = true;
             }
         }
-        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART => {
+        EVENT_SYSTEM_MINIMIZESTART => {
+            // Obuntu `special:minimized`: hide immediately (kills ugly Win95 bottom-left stub!) & keep in Dock
+            rt.manager.remove_window(id);
+            if !rt.minimized_ids.contains(&id) {
+                rt.minimized_ids.push(id);
+            }
+            changed = true;
+        }
+        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
+            if event == EVENT_OBJECT_DESTROY {
+                rt.minimized_ids.retain(|&x| x != id);
+            }
             if rt.manager.find_window_workspace(id).is_some() {
-                // Only remove if destroyed or not intentionally cloaked by WM
                 if event == EVENT_OBJECT_DESTROY || rt.manager.find_window_workspace(id) == Some(rt.manager.active_workspace) && !rt.manager.show_desktop {
                     rt.manager.remove_window(id);
                     changed = true;
@@ -648,8 +758,16 @@ fn handle_hotkey(hotkey_id: i32) {
             launch_shell_overlay("--switcher");
             return;
         }
-        HK_CAPTURE => {
-            launch_capture();
+        HK_CAPTURE | HK_PRINT_REGION => {
+            launch_capture_snip();
+            return;
+        }
+        HK_PRINT_FULL => {
+            launch_capture_full();
+            return;
+        }
+        HK_PRINT_WINDOW => {
+            launch_capture_window();
             return;
         }
         HK_NOTES => {
@@ -763,6 +881,25 @@ fn handle_hotkey(hotkey_id: i32) {
             HK_DESKTOP => {
                 rt.manager.show_desktop = !rt.manager.show_desktop;
                 need_apply = true;
+            }
+            HK_MINIMIZE => {
+                if let Some(id) = focused_id {
+                    rt.manager.remove_window(id);
+                    if !rt.minimized_ids.contains(&id) {
+                        rt.minimized_ids.push(id);
+                    }
+                    need_apply = true;
+                }
+            }
+            HK_RESTORE_MIN => {
+                if let Some(id) = rt.minimized_ids.pop() {
+                    if unsafe { IsWindow(id_to_hwnd(id)) != 0 } {
+                        rt.manager.add_window(id);
+                        rt.manager.focused = Some(id);
+                        focus_after = Some(id);
+                        need_apply = true;
+                    }
+                }
             }
             HK_SCRATCH_TOGGLE => {
                 rt.manager.toggle_scratchpad();
@@ -975,7 +1112,13 @@ fn drain_pending_ipc_cmds() {
             WmCommand::FocusWindow { hwnd } => {
                 if let Some(lock) = STATE.get() {
                     if let Ok(mut rt) = lock.lock() {
-                        if let Some(ws) = rt.manager.find_window_workspace(hwnd) {
+                        if rt.minimized_ids.contains(&hwnd) {
+                            rt.minimized_ids.retain(|&x| x != hwnd);
+                            rt.manager.add_window(hwnd);
+                            rt.manager.focused = Some(hwnd);
+                            focus_after = Some(hwnd);
+                            need_apply = true;
+                        } else if let Some(ws) = rt.manager.find_window_workspace(hwnd) {
                             rt.manager.switch_workspace(ws);
                             rt.manager.focused = Some(hwnd);
                             focus_after = Some(hwnd);
@@ -1058,6 +1201,11 @@ fn register_hotkeys(hwnd: HWND) {
         (HK_CLIPBOARD, alt_shift, b'V' as u32),
         (HK_SWITCHER, alt, 0xC0),      // Alt+` (tilde/grave)
         (HK_CAPTURE, alt_shift, b'C' as u32),
+        (HK_PRINT_REGION, MOD_NOREPEAT, 0x2C),                // Print Screen -> Interactive Region Snip (copy + save)
+        (HK_PRINT_FULL, MOD_SHIFT | MOD_NOREPEAT, 0x2C),      // Shift+Print -> Full Screen Screenshot (copy + save)
+        (HK_PRINT_WINDOW, MOD_CONTROL | MOD_NOREPEAT, 0x2C),  // Ctrl+Print -> Active Window Screenshot (copy + save)
+        (HK_MINIMIZE, alt, b'M' as u32),                      // Alt+M -> Minimise to hidden workspace (Obuntu Super+M)
+        (HK_RESTORE_MIN, alt_shift, b'M' as u32),             // Alt+Shift+M -> Restore last minimised (Obuntu Super+Shift+M)
         (HK_NOTES, alt_shift, b'N' as u32),
         (HK_CHEATSHEET, alt, 0x70),    // Alt+F1
         (HK_POWER, alt_shift, b'E' as u32),
@@ -1124,6 +1272,7 @@ pub fn run() -> Result<(), String> {
             theme,
             user_cfg,
             borderless_ids: HashSet::new(),
+            minimized_ids: Vec::new(),
             ui_thread_id,
             pending_cmds: VecDeque::new(),
         }))
@@ -1218,7 +1367,8 @@ pub fn run() -> Result<(), String> {
             HK_TERM, HK_FILES, HK_PALETTE, HK_CLOSE_W, HK_CLOSE_Q, HK_FLOAT, HK_FULLSCREEN,
             HK_LAYOUT, HK_DESKTOP, HK_RELOAD, HK_EXIT, HK_FOCUS_L, HK_FOCUS_R, HK_FOCUS_U,
             HK_FOCUS_D, HK_FOCUS_AL, HK_FOCUS_AR, HK_FOCUS_AU, HK_FOCUS_AD, HK_SWAP_L, HK_SWAP_R,
-            HK_SWAP_U, HK_SWAP_D,
+            HK_SWAP_U, HK_SWAP_D, HK_CAPTURE, HK_PRINT_REGION, HK_PRINT_FULL, HK_PRINT_WINDOW,
+            HK_MINIMIZE, HK_RESTORE_MIN,
         ] {
             UnregisterHotKey(msg_hwnd, id);
         }

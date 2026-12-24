@@ -900,6 +900,7 @@ pub fn run_debloat(profile: Profile, keep_xbox: bool, keep_onedrive: bool, dry_r
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0u32),
         (r"HKCU\System\GameConfigStore", "GameDVR_Enabled", 0u32),
         (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0u32),
+        (r"HKCU\Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled", 0u32),
     ];
     for (path, name, val) in extra_ram_tweaks {
         if dry_run {
@@ -919,17 +920,30 @@ pub fn run_debloat(profile: Profile, keep_xbox: bool, keep_onedrive: bool, dry_r
     Ok(())
 }
 
-/// Captures the full virtual screen directly into RAM clipboard (`CF_DIB`, zero disk writes
-/// by default — matching Obuntu Linux's RAM-only screenshots; replaces Windows Snipping Tool).
-/// Optionally writes a BMP file when `save_path` is provided.
-pub fn capture_screenshot(save_path: Option<&Path>) -> Result<(i32, i32, usize), String> {
-    const CF_DIB: u32 = 8;
-    unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+pub fn default_screenshot_path() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE").ok()?;
+    let dir = PathBuf::from(home).join("Pictures").join("Screenshots");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(dir.join(format!("obuntu-{ts}.bmp")))
+}
 
+/// Captures an arbitrary screen rectangle `(vx, vy, vw, vh)` directly into the Windows clipboard
+/// (`CF_DIB`) and optionally writes a `.bmp` file when `save_path` is provided.
+pub fn capture_rect(
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    save_path: Option<&Path>,
+) -> Result<(i32, i32, usize), String> {
+    const CF_DIB: u32 = 8;
+    let vw = vw.max(1);
+    let vh = vh.max(1);
+    unsafe {
         let hdc_screen = GetDC(std::ptr::null_mut());
         if hdc_screen.is_null() {
             return Err("GetDC(NULL) failed".into());
@@ -970,7 +984,6 @@ pub fn capture_screenshot(save_path: Option<&Path>) -> Result<(i32, i32, usize),
             return Err("GetDIBits failed".into());
         }
 
-        // Put CF_DIB directly into RAM clipboard
         let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
         let dib_size = hdr_size + pixel_bytes;
         if OpenClipboard(std::ptr::null_mut()) != 0 {
@@ -993,7 +1006,6 @@ pub fn capture_screenshot(save_path: Option<&Path>) -> Result<(i32, i32, usize),
         }
 
         if let Some(out_path) = save_path {
-            // 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER + pixels
             let file_size = (14 + dib_size) as u32;
             let pixel_offset = (14 + hdr_size) as u32;
             let mut file_buf = Vec::with_capacity(file_size as usize);
@@ -1012,6 +1024,46 @@ pub fn capture_screenshot(save_path: Option<&Path>) -> Result<(i32, i32, usize),
         }
 
         Ok((vw, vh, dib_size))
+    }
+}
+
+/// Captures the full virtual screen directly into RAM clipboard (`CF_DIB`) and optionally saves to disk.
+pub fn capture_screenshot(save_path: Option<&Path>) -> Result<(i32, i32, usize), String> {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        capture_rect(vx, vy, vw, vh, save_path)
+    }
+}
+
+/// Captures the currently focused window (`Ctrl+Print`, matching Obuntu Linux `obuntu-capture window`).
+pub fn capture_active_window(save_path: Option<&Path>) -> Result<(i32, i32, usize), String> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return capture_screenshot(save_path);
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        let got_dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut rc as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        ) == 0;
+        if !got_dwm && GetWindowRect(hwnd, &mut rc) == 0 {
+            return capture_screenshot(save_path);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 10 || h < 10 {
+            return capture_screenshot(save_path);
+        }
+        capture_rect(rc.left, rc.top, w, h, save_path)
     }
 }
 
@@ -1961,15 +2013,19 @@ pub fn purge_microsoft_edge(force: bool, dry_run: bool) -> Result<(), String> {
 /// completely outside any caller Job Object! Falls back to `schtasks` one-shot or Win32 breakaway.
 pub fn spawn_persistent_supervisor(shell_exe: &Path) {
     let exe_esc = shell_exe.display().to_string().replace('\'', "''");
+    // Use -RunLevel Highest when running elevated so obuntu-win-wm.exe can tile & style
+    // elevated windows (Task Manager, Admin terminals, elevated IDEs) without Windows UIPI blocking!
     let ps = format!(
         "$ErrorActionPreference='SilentlyContinue'; \
+         $isAdm = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+         $lvl = if ($isAdm) {{ 'Highest' }} else {{ 'Limited' }}; \
          $a = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '--supervisor'; \
          $t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
          $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
               -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) \
               -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) \
               -MultipleInstances IgnoreNew; \
-         $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited; \
+         $p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel $lvl; \
          Register-ScheduledTask -TaskName 'ObuntuWinShellWatchdog' -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; \
          Start-ScheduledTask -TaskName 'ObuntuWinShellWatchdog'"
     );
@@ -2308,6 +2364,184 @@ pub fn configure_shell_mode(mode: &str, bin_dir: &Path, kill_waste_now: bool, dr
     Ok(())
 }
 
+/// Installs official Obuntu theme wallpapers (`windows/themes/wallpapers/*.jpg`), hides all Windows
+/// desktop icons (`HideIcons=1`, `NoDesktop=1`), disables Spotlight lock-screen ads, sets Obuntu
+/// wallpaper for Desktop + Lock Screen, optionally strips stock Windows wallpapers (`C:\Windows\Web`),
+/// and installs Obuntu's official fonts (`Inter`, `JetBrains Mono`, `Symbols Nerd Font Mono`).
+pub fn install_obuntu_wallpapers_and_fonts(
+    theme_id: &str,
+    strip_windows_wallpapers: bool,
+    install_fonts: bool,
+    dry_run: bool,
+) {
+    let wp_dst = default_state_root().join("wallpapers");
+    let cur_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let repo_wp_candidates = [
+        cur_dir.join(r"..\..\windows\themes\wallpapers"),
+        cur_dir.join(r"..\windows\themes\wallpapers"),
+        PathBuf::from(r"windows\themes\wallpapers"),
+    ];
+
+    if dry_run {
+        println!("[dry-run] Would sync Obuntu wallpapers -> {}, hide all desktop icons, set Obuntu wallpaper for Desktop & Lock Screen, strip stock Windows wallpapers={strip_windows_wallpapers}, install Obuntu fonts={install_fonts}", wp_dst.display());
+        return;
+    }
+
+    let _ = std::fs::create_dir_all(&wp_dst);
+    let prog_wp = PathBuf::from(r"C:\ProgramData\Obuntu\wallpapers");
+    let _ = std::fs::create_dir_all(&prog_wp);
+
+    // 1. Copy all synced Obuntu theme wallpapers
+    for src_dir in &repo_wp_candidates {
+        if src_dir.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(src_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let name = entry.file_name();
+                        let _ = std::fs::copy(&p, wp_dst.join(&name));
+                        let _ = std::fs::copy(&p, prog_wp.join(&name));
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    // 2. Hide all desktop icons & disable Windows Spotlight ads permanently
+    let _ = reg_set_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        "HideIcons",
+        1,
+    );
+    let _ = reg_set_dword(
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+        "NoDesktop",
+        1,
+    );
+    let cdm = r"HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
+    let _ = reg_set_dword(cdm, "RotatingLockScreenEnabled", 0);
+    let _ = reg_set_dword(cdm, "RotatingLockScreenOverlayEnabled", 0);
+    let _ = reg_set_dword(cdm, "SubscribedContent-338387Enabled", 0);
+
+    // 3. Apply active Obuntu theme wallpaper to Desktop & Windows Lock Screen
+    let active_wp = {
+        let exact = wp_dst.join(format!("{theme_id}.jpg"));
+        let fallback = wp_dst.join("obuntu-obsidian.jpg");
+        if exact.is_file() {
+            Some(exact)
+        } else if fallback.is_file() {
+            Some(fallback)
+        } else {
+            None
+        }
+    };
+    if let Some(ref wp_path) = active_wp {
+        let wp_str = wp_path.display().to_string();
+        let _ = reg_set_sz(r"HKCU\Control Panel\Desktop", "Wallpaper", &wp_str);
+        let _ = reg_set_sz(r"HKCU\Control Panel\Desktop", "WallpaperStyle", "10"); // Fill / Cover
+        let _ = reg_set_sz(r"HKCU\Control Panel\Desktop", "TileWallpaper", "0");
+        let wp_w = to_wide(&wp_str);
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                0x0014, // SPI_SETDESKWALLPAPER
+                0,
+                wp_w.as_ptr() as *mut _,
+                0x0001 | 0x0002, // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+            );
+        }
+        // Set Lock Screen & system desktop image via PersonalizationCSP
+        let csp = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP";
+        let prog_active = prog_wp.join(wp_path.file_name().unwrap_or_default());
+        let lock_str = if prog_active.is_file() {
+            prog_active.display().to_string()
+        } else {
+            wp_str
+        };
+        let _ = reg_set_dword(csp, "LockScreenImageStatus", 1);
+        let _ = reg_set_sz(csp, "LockScreenImagePath", &lock_str);
+        let _ = reg_set_sz(csp, "LockScreenImageUrl", &lock_str);
+        let _ = reg_set_dword(csp, "DesktopImageStatus", 1);
+        let _ = reg_set_sz(csp, "DesktopImagePath", &lock_str);
+        let _ = reg_set_sz(csp, "DesktopImageUrl", &lock_str);
+    }
+
+    // 4. Strip stock Windows Bloom/Theme/4K/Screen wallpapers and place Obuntu Obsidian in img0.jpg
+    if strip_windows_wallpapers {
+        let ob_jpg = wp_dst.join("obuntu-obsidian.jpg");
+        let ob_esc = ob_jpg.display().to_string().replace('\'', "''");
+        let ps = format!(
+            "$dirs = @('C:\\Windows\\Web\\Wallpaper\\Windows','C:\\Windows\\Web\\Wallpaper\\Theme1','C:\\Windows\\Web\\Wallpaper\\Theme2','C:\\Windows\\Web\\4K','C:\\Windows\\Web\\Screen'); \
+             foreach ($d in $dirs) {{ \
+               if (Test-Path $d) {{ \
+                 takeown /F $d /R /D Y 2>$null | Out-Null; \
+                 icacls $d /grant Administrators:F /T /C /Q 2>$null | Out-Null; \
+                 Get-ChildItem $d -File -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; \
+               }} \
+             }}; \
+             if (Test-Path '{ob_esc}') {{ \
+               New-Item -ItemType Directory -Force -Path 'C:\\Windows\\Web\\Wallpaper\\Windows' | Out-Null; \
+               Copy-Item '{ob_esc}' 'C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg' -Force -ErrorAction SilentlyContinue; \
+             }}"
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .output();
+    }
+
+    // 5. Install Obuntu's official fonts: Symbols Nerd Font Mono + Inter + JetBrains Mono
+    if install_fonts {
+        let user_fonts = std::env::var("LOCALAPPDATA")
+            .map(|la| PathBuf::from(la).join(r"Microsoft\Windows\Fonts"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\Fonts"));
+        let _ = std::fs::create_dir_all(&user_fonts);
+        let repo_fonts_candidates = [
+            cur_dir.join(r"..\..\windows\fonts"),
+            cur_dir.join(r"..\windows\fonts"),
+            PathBuf::from(r"windows\fonts"),
+        ];
+        for src_dir in &repo_fonts_candidates {
+            let nerd = src_dir.join("SymbolsNerdFontMono-Regular.ttf");
+            if nerd.is_file() {
+                let dst = user_fonts.join("SymbolsNerdFontMono-Regular.ttf");
+                if std::fs::copy(&nerd, &dst).is_ok() {
+                    let _ = reg_set_sz(
+                        r"HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+                        "Symbols Nerd Font Mono (TrueType)",
+                        &dst.display().to_string(),
+                    );
+                }
+                break;
+            }
+        }
+
+        // Download official Inter & JetBrains Mono TTFs if not already installed (bounded timeout)
+        let fonts_esc = user_fonts.display().to_string().replace('\'', "''");
+        let ps_fonts = format!(
+            "$dir = '{fonts_esc}'; \
+             $reg = 'HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts'; \
+             $items = @( \
+               @{{ File='Inter-Regular.ttf'; Name='Inter (TrueType)'; Url='https://cdn.jsdelivr.net/gh/rsms/inter@v4.0/docs/font-files/InterVariable.ttf' }}, \
+               @{{ File='JetBrainsMono-Regular.ttf'; Name='JetBrains Mono (TrueType)'; Url='https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Regular.ttf' }}, \
+               @{{ File='JetBrainsMono-Bold.ttf'; Name='JetBrains Mono Bold (TrueType)'; Url='https://cdn.jsdelivr.net/gh/JetBrains/JetBrainsMono@v2.304/fonts/ttf/JetBrainsMono-Bold.ttf' }} \
+             ); \
+             foreach ($it in $items) {{ \
+               $dst = Join-Path $dir $it.File; \
+               if (-not (Test-Path $dst)) {{ \
+                 try {{ Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri $it.Url -OutFile $dst }} catch {{}} \
+               }}; \
+               if (Test-Path $dst) {{ Set-ItemProperty -Path $reg -Name $it.Name -Value $dst -ErrorAction SilentlyContinue }} \
+             }}"
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_fonts])
+            .output();
+    }
+}
+
 pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
     let cat = ThemeCatalog::embedded()?;
     let theme = cat
@@ -2325,6 +2559,7 @@ pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
         .ok()
         .map(|a| PathBuf::from(a).join("flea"));
     theme.write_state_files(&cur_dir, flea_dir.as_deref())?;
+    install_obuntu_wallpapers_and_fonts(&theme.id, false, false, false);
 
     let light_val: u32 = if theme.is_light() { 1 } else { 0 };
     let _ = reg_set_dword(

@@ -172,6 +172,22 @@ def sync_from_root(obuntu_root: pathlib.Path, repo_label: str, ref_label: str, c
             dst = up_qs / pathlib.Path(rel).name
             shutil.copy2(src, dst)
 
+    # 5b. Canonical Obuntu theme wallpapers & Nerd Font symbols
+    wp_out = REPO_ROOT / "windows/themes/wallpapers"
+    wp_out.mkdir(parents=True, exist_ok=True)
+    wp_count = 0
+    for entry in sorted(themes_src.iterdir()):
+        wp = entry / "wallpaper.jpg"
+        if wp.is_file():
+            shutil.copy2(wp, wp_out / f"{entry.name}.jpg")
+            wp_count += 1
+
+    fonts_out = REPO_ROOT / "windows/fonts"
+    fonts_out.mkdir(parents=True, exist_ok=True)
+    nerd_src = obuntu_root / "overlay/usr/local/share/fonts/NerdFonts/SymbolsNerdFontMono-Regular.ttf"
+    if nerd_src.is_file():
+        shutil.copy2(nerd_src, fonts_out / nerd_src.name)
+
     # 6. Provenance manifest
     source_meta = {
         "upstream_repo": repo_label,
@@ -179,6 +195,7 @@ def sync_from_root(obuntu_root: pathlib.Path, repo_label: str, ref_label: str, c
         "flea_windows_repo": "obuntu-os/flea",
         "flea_windows_ref": "feat/windows-layer",
         "themes_count": catalog["count"],
+        "wallpapers_count": wp_count,
         "cli_privacy_optouts_count": len(optouts),
         "flea_plugins": flea_ids,
     }

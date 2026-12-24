@@ -766,8 +766,24 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             plugin_cli(&full, args.iter().any(|a| a == "--json"))
         }
         "obuntu-capture" => {
-            let (w, h, b) = capture_screenshot(None)?;
-            println!("[capture] {w}x{h} ({} KB) copied to RAM clipboard.", b / 1024);
+            let mode = args.first().map(String::as_str).unwrap_or("region");
+            match mode {
+                "region" => {
+                    let _ = Command::new(bin_dir.join("obuntu-win-shell.exe"))
+                        .arg("--snip")
+                        .spawn();
+                }
+                "window" => {
+                    let p = crate::win_ops::default_screenshot_path();
+                    let (w, h, b) = crate::win_ops::capture_active_window(p.as_deref())?;
+                    println!("[capture] Window {w}x{h} ({} KB) copied to clipboard.", b / 1024);
+                }
+                _ => {
+                    let p = crate::win_ops::default_screenshot_path();
+                    let (w, h, b) = capture_screenshot(p.as_deref())?;
+                    println!("[capture] Monitor {w}x{h} ({} KB) copied to clipboard.", b / 1024);
+                }
+            }
             Ok(())
         }
         "flea" => {

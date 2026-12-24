@@ -557,8 +557,37 @@ fn copy_text_to_clipboard(text: &str) {
     }
 }
 
+fn pick_obuntu_font(preferred: &str, fallback: &str) -> &'static str {
+    static INTER_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static JB_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let has_font = |key: &str| -> bool {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .and_then(|la| std::fs::read_dir(PathBuf::from(la).join(r"Microsoft\Windows\Fonts")).ok())
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains(key)
+                })
+            })
+            .unwrap_or(false)
+    };
+    if preferred == "Inter" {
+        if *INTER_OK.get_or_init(|| has_font("inter")) {
+            return "Inter";
+        }
+    } else if preferred == "JetBrains Mono" {
+        if *JB_OK.get_or_init(|| has_font("jetbrains")) {
+            return "JetBrains Mono";
+        }
+    }
+    if fallback == "Consolas" { "Consolas" } else { "Segoe UI" }
+}
+
 fn make_font(height: i32, bold: bool) -> windows_sys::Win32::Graphics::Gdi::HFONT {
-    let face = to_wide("Segoe UI");
+    let face = to_wide(pick_obuntu_font("Inter", "Segoe UI"));
     unsafe {
         CreateFontW(
             -height,
@@ -1982,7 +2011,8 @@ pub fn run_supervisor() -> Result<(), String> {
         return Err(format!("{} missing; fell back to explorer.exe", wm_exe.display()));
     }
 
-    // Start the native Top Bar and Bottom Dock (monitored & auto-restarted below)
+    // Start the native Wallpaper surface (hyprpaper twin), Top Bar, and Bottom Dock (monitored & auto-restarted)
+    let mut wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
     let mut bar_child = Command::new(&shell_exe).spawn().ok();
     let mut dock_child = Command::new(&shell_exe).arg("--dock").spawn().ok();
     let mut crashes: Vec<Instant> = Vec::new();
@@ -1998,7 +2028,14 @@ pub fn run_supervisor() -> Result<(), String> {
         };
 
         let exit_status = loop {
-            // Keep Top Bar & Bottom Dock alive even if one is accidentally closed
+            // Keep Wallpaper, Top Bar & Bottom Dock alive even if one is accidentally closed
+            if let Some(ref mut w) = wp_child {
+                if matches!(w.try_wait(), Ok(Some(_))) {
+                    wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
+                }
+            } else {
+                wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
+            }
             if let Some(ref mut b) = bar_child {
                 if matches!(b.try_wait(), Ok(Some(_))) {
                     bar_child = Command::new(&shell_exe).spawn().ok();
@@ -2029,6 +2066,9 @@ pub fn run_supervisor() -> Result<(), String> {
         let exit_ok = matches!(&exit_status, Ok(s) if s.success()) && started_at.elapsed() >= Duration::from_secs(2);
         if exit_ok {
             // Intentional WM exit (Alt+Shift+Q): cleanly launch explorer.exe so user isn't stranded
+            if let Some(mut wp) = wp_child.take() {
+                let _ = wp.kill();
+            }
             if let Some(mut bar) = bar_child.take() {
                 let _ = bar.kill();
             }
@@ -2043,6 +2083,9 @@ pub fn run_supervisor() -> Result<(), String> {
         crashes.retain(|t| now.duration_since(*t) < Duration::from_secs(30));
         crashes.push(now);
         if crashes.len() >= 3 {
+            if let Some(mut wp) = wp_child.take() {
+                let _ = wp.kill();
+            }
             if let Some(mut bar) = bar_child.take() {
                 let _ = bar.kill();
             }
@@ -2120,7 +2163,7 @@ fn launch_dock_pin(pin: &DockPin) {
             .spawn();
     } else if cmd.contains("setup") || pin.glyph == "settings" {
         let _ = Command::new(sibling_exe("obuntu-win-shell.exe"))
-            .arg("--cheatsheet")
+            .arg("--setup")
             .spawn();
     } else if !pin.cmd.trim().is_empty() {
         let _ = Command::new("cmd.exe")
@@ -2515,7 +2558,85 @@ unsafe extern "system" fn dock_wnd_proc(
                         x += tile_w + gap;
                     }
 
-                    // 3. Hairline + unpinned running apps (mono initial + running dots, exact Dock.qml!)
+/// Extracts and draws the real Win32 application `HICON` for any unpinned running window
+/// in the Command Dock (matching Obuntu Linux `Dock.qml` where running apps display their own icon!).
+/// Returns `true` if a real app icon was drawn.
+unsafe fn draw_real_window_icon(hdc: HDC, hwnd_id: u64, x: i32, y: i32, sz: i32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, DrawIconEx, GetClassLongPtrW, GetWindowThreadProcessId, SendMessageTimeoutW,
+        DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON, SMTO_ABORTIFHUNG, WM_GETICON,
+    };
+    let hwnd = hwnd_id as usize as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+
+    let mut owned = false;
+    let mut hicon: HICON = std::ptr::null_mut();
+
+    for kind in [2usize, 0usize, 1usize] {
+        let mut res: usize = 0;
+        if SendMessageTimeoutW(hwnd, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG, 40, &mut res) != 0 && res != 0 {
+            hicon = res as HICON;
+            break;
+        }
+    }
+    if hicon.is_null() {
+        let c1 = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+        if c1 != 0 {
+            hicon = c1 as HICON;
+        } else {
+            let c2 = GetClassLongPtrW(hwnd, GCLP_HICON);
+            if c2 != 0 {
+                hicon = c2 as HICON;
+            }
+        }
+    }
+    if hicon.is_null() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !hproc.is_null() {
+                let mut buf = [0u16; 520];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                    let mut small: HICON = std::ptr::null_mut();
+                    let mut large: HICON = std::ptr::null_mut();
+                    let n = ExtractIconExW(buf.as_ptr(), 0, &mut large, &mut small, 1);
+                    if n > 0 {
+                        if !small.is_null() {
+                            hicon = small;
+                            owned = true;
+                            if !large.is_null() {
+                                DestroyIcon(large);
+                            }
+                        } else if !large.is_null() {
+                            hicon = large;
+                            owned = true;
+                        }
+                    }
+                }
+                CloseHandle(hproc);
+            }
+        }
+    }
+
+    if hicon.is_null() {
+        return false;
+    }
+    let ok = DrawIconEx(hdc, x, y, hicon, sz, sz, 0, std::ptr::null_mut(), DI_NORMAL) != 0;
+    if owned {
+        DestroyIcon(hicon);
+    }
+    ok
+}
+
+                    // 3. Hairline + unpinned running apps (REAL Win32 HICON app icons + running/minimized dots!)
                     let others = unpinned_running_windows(&pins, wm_snap.as_ref());
                     if !others.is_empty() {
                         let sep2_x = x + (sep / 2) - 1;
@@ -2524,6 +2645,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         x += sep;
 
                         SelectObject(hdc, font_mono_b as _);
+                        let icon_sz = (18.0 * k).round() as i32;
                         for win in others {
                             if x + tile_w > w - 4 {
                                 break;
@@ -2533,26 +2655,31 @@ unsafe extern "system" fn dock_wnd_proc(
                             if hov {
                                 fill_round_rect_shell(hdc, &tile, 4, &c.surface, None);
                             }
-                            let initial = win
-                                .title
-                                .chars()
-                                .find(|ch| ch.is_alphanumeric())
-                                .unwrap_or('?')
-                                .to_ascii_uppercase()
-                                .to_string();
-                            SetTextColor(
-                                hdc,
-                                hex_to_colorref(if hov {
-                                    &c.cyan
-                                } else if win.focused {
-                                    &c.accent
-                                } else {
-                                    &c.fg
-                                }),
-                            );
-                            let iw = to_wide(&initial);
-                            let mut id = tile;
-                            DrawTextW(hdc, iw.as_ptr(), -1, &mut id, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            let ix = tile.left + (tile_w - icon_sz) / 2;
+                            let iy = tile.top + (tile_h - icon_sz) / 2 - 1;
+                            let drew_icon = draw_real_window_icon(hdc, win.hwnd, ix, iy, icon_sz);
+                            if !drew_icon {
+                                let initial = win
+                                    .title
+                                    .chars()
+                                    .find(|ch| ch.is_alphanumeric())
+                                    .unwrap_or('?')
+                                    .to_ascii_uppercase()
+                                    .to_string();
+                                SetTextColor(
+                                    hdc,
+                                    hex_to_colorref(if hov {
+                                        &c.cyan
+                                    } else if win.focused {
+                                        &c.accent
+                                    } else {
+                                        &c.fg
+                                    }),
+                                );
+                                let iw = to_wide(&initial);
+                                let mut id = tile;
+                                DrawTextW(hdc, iw.as_ptr(), -1, &mut id, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            }
                             let dw = if win.focused { 10 } else { 4 };
                             let drc = RECT {
                                 left: tile.left + (tile_w - dw) / 2,

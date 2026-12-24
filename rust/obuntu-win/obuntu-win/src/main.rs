@@ -37,7 +37,7 @@ USAGE:
   obuntu-win snapshot create [label]|restore <latest|path> [--dry-run]
   obuntu-win kill-waste [--dry-run]
   obuntu-win trim-ram [--dry-run]
-  obuntu-win capture [--save <path.bmp>]
+  obuntu-win capture [--region | --window] [--save <path.bmp> | --save-default]
   obuntu-win clean-disk [--dry-run]
   obuntu-win purge-replaced [--include-capabilities] [--dry-run]
   obuntu-win ai status|models|enable [--mcp]|disable|pause|resume|stop|purge-windows-ai|diagnose [--ask] [--dry-run] [--json]
@@ -138,6 +138,19 @@ fn main() {
                     if let Some(t) = cat.get(&id) {
                         println!("{:<24} {:<6} {}", t.id, t.mode, t.name);
                     }
+                }
+                return;
+            }
+            if sub == "install-assets" {
+                let id = args.get(2).map(String::as_str).unwrap_or("obuntu-obsidian");
+                #[cfg(windows)]
+                {
+                    win_ops::install_obuntu_wallpapers_and_fonts(id, true, true, dry_run);
+                    println!("[theme] Installed Obuntu wallpapers & fonts, hid desktop icons, and replaced stock Windows backgrounds.");
+                }
+                #[cfg(not(windows))]
+                {
+                    println!("[linux] theme install-assets ({id}) runs on Windows");
                 }
                 return;
             }
@@ -357,13 +370,39 @@ fn main() {
         }
         "capture" => {
             let save = flag_val(&args, "--save");
+            let save_default = has_flag(&args, "--save-default");
+            let want_region = has_flag(&args, "--region") || args.get(1).map(String::as_str) == Some("region");
+            let want_window = has_flag(&args, "--window") || args.get(1).map(String::as_str) == Some("window");
             #[cfg(windows)]
             {
-                let path = save.as_deref().map(std::path::Path::new);
-                match win_ops::capture_screenshot(path) {
+                if want_region {
+                    let cur_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    let bin_dir = obuntu_win_core::theme::default_state_root().join("bin");
+                    let shell = if cur_dir.join("obuntu-win-shell.exe").is_file() {
+                        cur_dir.join("obuntu-win-shell.exe")
+                    } else {
+                        bin_dir.join("obuntu-win-shell.exe")
+                    };
+                    let _ = std::process::Command::new(shell).arg("--snip").spawn();
+                    return;
+                }
+                let auto_path = if save.is_none() && save_default {
+                    win_ops::default_screenshot_path()
+                } else {
+                    save.as_ref().map(std::path::PathBuf::from)
+                };
+                let res = if want_window {
+                    win_ops::capture_active_window(auto_path.as_deref())
+                } else {
+                    win_ops::capture_screenshot(auto_path.as_deref())
+                };
+                match res {
                     Ok((w, h, bytes)) => {
-                        if let Some(p) = save {
-                            println!("[capture] Captured {w}x{h} ({} KB) to RAM clipboard and saved -> {p}", bytes / 1024);
+                        if let Some(p) = auto_path {
+                            println!("[capture] Captured {w}x{h} ({} KB) to clipboard and saved -> {}", bytes / 1024, p.display());
                         } else {
                             println!("[capture] Captured {w}x{h} ({} KB) to RAM clipboard (zero disk files written).", bytes / 1024);
                         }
@@ -376,7 +415,7 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
-                let _ = save;
+                let _ = (save, save_default, want_region, want_window);
                 println!("[linux] capture runs on Windows");
             }
         }
@@ -750,6 +789,7 @@ fn main() {
                 }
                 let _ = win_ops::run_privacy_and_hardening(false, dry_run);
                 let _ = win_ops::apply_theme(&theme_id, dry_run);
+                win_ops::install_obuntu_wallpapers_and_fonts(&theme_id, true, true, dry_run);
                 let kill_now = shell_mode == "replace";
                 if let Err(e) = win_ops::configure_shell_mode(&shell_mode, &bin_dir, kill_now, dry_run) {
                     eprintln!("shell error: {e}");

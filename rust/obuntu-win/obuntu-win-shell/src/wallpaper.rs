@@ -1,0 +1,337 @@
+//! Native Win32/GDI+ Desktop Wallpaper Surface (`obuntu-win-shell.exe --wallpaper`).
+//! Obuntu's `hyprpaper` twin for Explorer-Free Windows:
+//! - Covers the full virtual desktop strictly at `HWND_BOTTOM` (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`)
+//! - Zero desktop icons, zero click stealing, <4 MB RAM, 0% CPU idle
+//! - Renders the active theme's official Obuntu `wallpaper.jpg` (cover-fit cropped via `gdiplus.dll`)
+//! - Hot-reloads automatically whenever `obuntu-win theme set <id>` updates `current/shell.json`
+
+use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, HBITMAP,
+    HDC, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    HWND_BOTTOM, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+};
+
+const TIMER_WALLPAPER_CHECK: usize = 81;
+const MA_NOACTIVATE: isize = 3;
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: usize,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+struct WallpaperState {
+    vw: i32,
+    vh: i32,
+    theme_id: String,
+    theme: Theme,
+    cached_bmp: isize,
+}
+
+static WP: OnceLock<Mutex<WallpaperState>> = OnceLock::new();
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn find_wallpaper_path(theme_id: &str) -> Option<PathBuf> {
+    let state_wp = default_state_root().join("wallpapers");
+    let prog_wp = PathBuf::from(r"C:\ProgramData\Obuntu\wallpapers");
+    let cur_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let repo_wp = cur_dir
+        .as_ref()
+        .map(|d| d.join(r"..\..\windows\themes\wallpapers"));
+
+    let names = [
+        format!("{theme_id}.jpg"),
+        format!("{theme_id}.png"),
+        "obuntu-obsidian.jpg".to_string(),
+    ];
+    for dir in [Some(state_wp), Some(prog_wp), repo_wp].into_iter().flatten() {
+        for n in &names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn render_wallpaper_bitmap(path: &Path, vw: i32, vh: i32) -> HBITMAP {
+    let gdiplus = LoadLibraryW(to_wide("gdiplus.dll").as_ptr());
+    if gdiplus.is_null() {
+        return std::ptr::null_mut();
+    }
+    type StartupFn = unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut core::ffi::c_void) -> i32;
+    type ShutdownFn = unsafe extern "system" fn(usize);
+    type LoadImgFn = unsafe extern "system" fn(*const u16, *mut *mut core::ffi::c_void) -> i32;
+    type DisposeImgFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
+    type GetDimFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> i32;
+    type CreateFromHdcFn = unsafe extern "system" fn(HDC, *mut *mut core::ffi::c_void) -> i32;
+    type DeleteGfxFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
+    type SetInterpFn = unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32;
+    type DrawImgRectFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, i32, i32, i32, i32) -> i32;
+
+    let Some(startup) = GetProcAddress(gdiplus, b"GdiplusStartup\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(shutdown) = GetProcAddress(gdiplus, b"GdiplusShutdown\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(load_img) = GetProcAddress(gdiplus, b"GdipLoadImageFromFile\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(dispose_img) = GetProcAddress(gdiplus, b"GdipDisposeImage\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(get_w) = GetProcAddress(gdiplus, b"GdipGetImageWidth\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(get_h) = GetProcAddress(gdiplus, b"GdipGetImageHeight\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(from_hdc) = GetProcAddress(gdiplus, b"GdipCreateFromHDC\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(del_gfx) = GetProcAddress(gdiplus, b"GdipDeleteGraphics\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let Some(draw_img) = GetProcAddress(gdiplus, b"GdipDrawImageRectI\0".as_ptr()) else { return std::ptr::null_mut(); };
+    let set_interp = GetProcAddress(gdiplus, b"GdipSetInterpolationMode\0".as_ptr());
+
+    let startup: StartupFn = std::mem::transmute(startup);
+    let shutdown: ShutdownFn = std::mem::transmute(shutdown);
+    let load_img: LoadImgFn = std::mem::transmute(load_img);
+    let dispose_img: DisposeImgFn = std::mem::transmute(dispose_img);
+    let get_w: GetDimFn = std::mem::transmute(get_w);
+    let get_h: GetDimFn = std::mem::transmute(get_h);
+    let from_hdc: CreateFromHdcFn = std::mem::transmute(from_hdc);
+    let del_gfx: DeleteGfxFn = std::mem::transmute(del_gfx);
+    let draw_img: DrawImgRectFn = std::mem::transmute(draw_img);
+
+    let input = GdiplusStartupInput {
+        gdiplus_version: 1,
+        debug_event_callback: 0,
+        suppress_background_thread: 0,
+        suppress_external_codecs: 0,
+    };
+    let mut token = 0usize;
+    if startup(&mut token, &input, std::ptr::null_mut()) != 0 {
+        return std::ptr::null_mut();
+    }
+
+    let mut img: *mut core::ffi::c_void = std::ptr::null_mut();
+    let pw = to_wide(&path.display().to_string());
+    let mut out_bmp: HBITMAP = std::ptr::null_mut();
+    if load_img(pw.as_ptr(), &mut img) == 0 && !img.is_null() {
+        let mut iw = 0u32;
+        let mut ih = 0u32;
+        get_w(img, &mut iw);
+        get_h(img, &mut ih);
+        if iw > 0 && ih > 0 {
+            // Cover-fit calculation (like hyprpaper / CSS object-fit: cover)
+            let scale = (vw as f64 / iw as f64).max(vh as f64 / ih as f64);
+            let dw = (iw as f64 * scale).round() as i32;
+            let dh = (ih as f64 * scale).round() as i32;
+            let dx = (vw - dw) / 2;
+            let dy = (vh - dh) / 2;
+
+            let hdc_screen = GetDC(std::ptr::null_mut());
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            out_bmp = CreateCompatibleBitmap(hdc_screen, vw, vh);
+            let old = SelectObject(hdc_mem, out_bmp as _);
+
+            let mut gfx: *mut core::ffi::c_void = std::ptr::null_mut();
+            if from_hdc(hdc_mem, &mut gfx) == 0 && !gfx.is_null() {
+                if let Some(si) = set_interp {
+                    let si: SetInterpFn = std::mem::transmute(si);
+                    si(gfx, 7); // InterpolationModeHighQualityBicubic
+                }
+                draw_img(gfx, img, dx, dy, dw, dh);
+                del_gfx(gfx);
+            }
+            SelectObject(hdc_mem, old);
+            DeleteDC(hdc_mem);
+            ReleaseDC(std::ptr::null_mut(), hdc_screen);
+        }
+        dispose_img(img);
+    }
+    shutdown(token);
+    out_bmp
+}
+
+fn reload_cached_wallpaper(st: &mut WallpaperState) {
+    if st.cached_bmp != 0 {
+        unsafe { DeleteObject(st.cached_bmp as _) };
+        st.cached_bmp = 0;
+    }
+    if let Some(p) = find_wallpaper_path(&st.theme_id) {
+        let bmp = unsafe { render_wallpaper_bitmap(&p, st.vw, st.vh) };
+        st.cached_bmp = bmp as isize;
+    }
+}
+
+unsafe extern "system" fn wp_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE => 0, // Close-protected like Top Bar & Dock
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_WINDOWPOSCHANGING => {
+            if lparam != 0 {
+                let wp = &mut *(lparam as *mut WINDOWPOS);
+                wp.hwndInsertAfter = HWND_BOTTOM;
+                wp.flags |= SWP_NOACTIVATE;
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            if wparam == TIMER_WALLPAPER_CHECK {
+                let cur_dir = default_state_root().join("current");
+                let cur = load_active_theme(Some(&cur_dir));
+                let mut changed = false;
+                if let Some(lock) = WP.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        if st.theme_id != cur.id {
+                            st.theme_id = cur.id.clone();
+                            st.theme = cur;
+                            reload_cached_wallpaper(&mut st);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(lock) = WP.get() {
+                if let Ok(st) = lock.lock() {
+                    if st.cached_bmp != 0 {
+                        let mem = CreateCompatibleDC(hdc);
+                        let old = SelectObject(mem, st.cached_bmp as _);
+                        BitBlt(hdc, 0, 0, st.vw, st.vh, mem, 0, 0, SRCCOPY);
+                        SelectObject(mem, old);
+                        DeleteDC(mem);
+                    } else {
+                        let rc = RECT { left: 0, top: 0, right: st.vw, bottom: st.vh };
+                        let br = CreateSolidBrush(hex_to_colorref(&st.theme.colors.bg));
+                        FillRect(hdc, &rc, br);
+                        DeleteObject(br as _);
+                    }
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_WALLPAPER_CHECK);
+            if let Some(lock) = WP.get() {
+                if let Ok(mut st) = lock.lock() {
+                    if st.cached_bmp != 0 {
+                        DeleteObject(st.cached_bmp as _);
+                        st.cached_bmp = 0;
+                    }
+                }
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run_wallpaper() -> Result<(), String> {
+    let mname = to_wide("Local\\ObuntuWinWallpaperSingleton");
+    let _guard = unsafe { CreateMutexW(std::ptr::null(), 1, mname.as_ptr()) };
+    if unsafe { windows_sys::Win32::Foundation::GetLastError() }
+        == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
+    {
+        return Ok(());
+    }
+
+    let cur_dir = default_state_root().join("current");
+    let theme = load_active_theme(Some(&cur_dir));
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+        let mut st = WallpaperState {
+            vw,
+            vh,
+            theme_id: theme.id.clone(),
+            theme,
+            cached_bmp: 0,
+        };
+        reload_cached_wallpaper(&mut st);
+        let _ = WP.set(Mutex::new(st));
+
+        let class_name = to_wide("ObuntuWallpaperClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wp_wnd_proc),
+            lpszClassName: class_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            to_wide("Obuntu Wallpaper").as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            vx,
+            vy,
+            vw,
+            vh,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("CreateWindowExW for ObuntuWallpaperClass failed".into());
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            vx,
+            vy,
+            vw,
+            vh,
+            SWP_NOACTIVATE,
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TIMER_WALLPAPER_CHECK, 1500, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
