@@ -353,6 +353,22 @@ pub fn winget_norestart_args(pkg_id: &str) -> &'static [&'static str] {
     }
 }
 
+/// Returns true for `winget upgrade` exit codes that signify a successful install:
+/// - `0`: clean success
+/// - `3010` (`ERROR_SUCCESS_REBOOT_REQUIRED`): succeeded with `--norestart` (deferred commit)
+/// - `-1978335189` (`0x8A15002B` / `APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE`): already current
+pub fn is_winget_upgrade_success_code(code: Option<i32>) -> bool {
+    matches!(code, Some(0) | Some(3010) | Some(-1_978_335_189))
+}
+
+/// Sanitizes a `winget` package ID into a safe subdirectory name under `cache\winget-stage\`.
+pub fn sanitize_stage_dir_name(pkg_id: &str) -> String {
+    pkg_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect()
+}
+
 /// Evaluates Cyber Essentials Plus v3.3.1 14-day SLA across pending security KBs.
 pub fn evaluate_ceplus_sla(kbs: &[PendingKb]) -> CePlusPatchSla {
     let mut worst_remaining: Option<i32> = None;

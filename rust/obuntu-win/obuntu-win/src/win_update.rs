@@ -948,10 +948,19 @@ fn run_winget_upgrade_norestart(pkg_id: &str, source_msstore: bool) -> bool {
     if !extra.is_empty() {
         cmd.args(extra);
     }
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    let ok = cmd
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .map(|o| obuntu_win_core::updates::is_winget_upgrade_success_code(o.status.code()))
+        .unwrap_or(false);
+    if ok {
+        let stage_dir = winget_stage_root()
+            .join(obuntu_win_core::updates::sanitize_stage_dir_name(pkg_id));
+        if stage_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+        }
+    }
+    ok
 }
 
 fn scan_winget_updates() -> Vec<PendingAppUpdate> {
@@ -1099,11 +1108,7 @@ fn apply_winget_and_running_apps(
 }
 
 fn stage_running_app_installer(app: &PendingAppUpdate) -> Option<PendingAppUpdate> {
-    let safe_id: String = app
-        .id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-        .collect();
+    let safe_id = obuntu_win_core::updates::sanitize_stage_dir_name(&app.id);
     let dir = winget_stage_root().join(&safe_id);
     let _ = std::fs::create_dir_all(&dir);
     let ok = Command::new(find_winget_exe())
@@ -1131,21 +1136,45 @@ fn stage_running_app_installer(app: &PendingAppUpdate) -> Option<PendingAppUpdat
     Some(rec)
 }
 
-/// Checks previously pre-staged running apps; any app the user has since closed is upgraded immediately.
+/// Checks previously pre-staged running apps (both tracked in `update-state.json` AND any
+/// orphaned directories under `cache\winget-stage\`); any app the user has since closed is
+/// upgraded immediately and its cached installer directory is reclaimed.
 pub fn apply_closed_staged_apps(dry_run: bool) -> usize {
     let root = default_state_root();
-    let Some(cached) = load_cached_update_state(&root) else {
-        return 0;
-    };
-    if cached.staged_running_apps.is_empty() {
+    let procs = snapshot_running_processes();
+    let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(cached) = load_cached_update_state(&root) {
+        for app in cached.staged_running_apps {
+            let key = app.id.to_ascii_lowercase();
+            if seen.insert(key) {
+                candidates.push((app.id, app.name, app.staged_installer));
+            }
+        }
+    }
+    let stage_root = winget_stage_root();
+    if let Ok(rd) = std::fs::read_dir(&stage_root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let id = entry.file_name().to_string_lossy().to_string();
+                let key = id.to_ascii_lowercase();
+                if seen.insert(key) {
+                    candidates.push((id.clone(), id, Some(path.display().to_string())));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
         return 0;
     }
-    let procs = snapshot_running_processes();
+
     let mut applied = 0usize;
-    for app in &cached.staged_running_apps {
+    for (id, name, staged_dir) in candidates {
         let still_running = !obuntu_win_core::updates::match_running_processes_for_app(
-            &app.id,
-            &app.name,
+            &id,
+            &name,
             &procs,
         )
         .is_empty();
@@ -1156,10 +1185,10 @@ pub fn apply_closed_staged_apps(dry_run: bool) -> usize {
             applied += 1;
             continue;
         }
-        let ok = run_winget_upgrade_norestart(&app.id, false);
+        let ok = run_winget_upgrade_norestart(&id, false);
         if ok {
             applied += 1;
-            if let Some(dir) = &app.staged_installer {
+            if let Some(dir) = staged_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -1542,14 +1571,36 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
 
     let (os_edition, hotpatch, zero_patch_detected) = detect_hotpatch_eligibility();
     let mut defender = query_defender_layer();
-    let pending_apps = scan_winget_updates();
+    let mut pending_apps = scan_winget_updates();
     let pending_kbs = query_wua_pending_kbs();
 
     let mut apps_applied = closed_staged_applied;
     let mut msix_applied = 0usize;
     let mut obuntu_swapped = 0usize;
     let mut wua_live_applied = 0usize;
-    let mut staged_running_apps: Vec<PendingAppUpdate> = Vec::new();
+    let mut staged_running_apps: Vec<PendingAppUpdate> = if opts.check_only {
+        // Preserve still-pending cached staged running apps across read-only `--check` scans
+        load_cached_update_state(&default_state_root())
+            .map(|c| {
+                c.staged_running_apps
+                    .into_iter()
+                    .filter(|s| {
+                        let still_pending = pending_apps
+                            .iter()
+                            .any(|p| p.id.eq_ignore_ascii_case(&s.id));
+                        let dir_ok = s
+                            .staged_installer
+                            .as_ref()
+                            .map(|d| Path::new(d).is_dir())
+                            .unwrap_or(false);
+                        still_pending && dir_ok
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     if !opts.check_only && !opts.obuntu_only {
         if opts.stage_only {
@@ -1586,6 +1637,11 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
             let (w_live, _w_staged) =
                 run_wua_live_and_stage(opts.apply && !opts.live_only, false, opts.dry_run);
             wua_live_applied = w_live;
+
+            // Refresh remaining pending apps so `update-state.json` & `--bar-chip` are immediately accurate
+            if !opts.dry_run && (a_cnt > 0 || m_cnt > 0) {
+                pending_apps = scan_winget_updates();
+            }
         }
     }
 
@@ -1595,6 +1651,16 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
         .filter(|a| a.source.eq_ignore_ascii_case("msstore"))
         .count();
     let winget_avail = pending_apps.len().saturating_sub(msix_avail);
+    let winget_remaining = if opts.dry_run {
+        winget_avail.saturating_sub(apps_applied)
+    } else {
+        winget_avail
+    };
+    let msix_remaining = if opts.dry_run {
+        msix_avail.saturating_sub(msix_applied)
+    } else {
+        msix_avail
+    };
 
     let kernel_baseline = inspect_kernel_baseline_state(&pending_kbs);
     let ceplus_sla = evaluate_ceplus_sla(&pending_kbs);
@@ -1606,7 +1672,7 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
         live_layers: LiveLayersSummary {
             defender,
             apps_winget: LiveLayerStatus {
-                status: if winget_avail == 0 || apps_applied >= winget_avail {
+                status: if winget_remaining == 0 {
                     "live_patched".into()
                 } else {
                     "updates_available".into()
@@ -1618,29 +1684,29 @@ pub fn run_update_cli(opts: UpdateOptions) -> Result<UpdateStateSnapshot, String
                     )
                 } else if apps_applied > 0 {
                     format!("{apps_applied} app(s) updated live (0 reboots)")
-                } else if winget_avail > 0 {
-                    format!("{winget_avail} app update(s) ready")
+                } else if winget_remaining > 0 {
+                    format!("{winget_remaining} app update(s) ready")
                 } else {
                     "All winget apps current".into()
                 },
-                available: winget_avail.saturating_sub(apps_applied),
+                available: winget_remaining,
                 applied_live: apps_applied,
                 staged_running: staged_running_apps.len(),
             },
             msix_store: LiveLayerStatus {
-                status: if msix_avail == 0 || msix_applied >= msix_avail {
+                status: if msix_remaining == 0 {
                     "live_patched".into()
                 } else {
                     "updates_available".into()
                 },
                 summary: if msix_applied > 0 {
                     format!("Store/MSIX synced live ({msix_applied}; defer-in-use active)")
-                } else if msix_avail > 0 {
-                    format!("{msix_avail} Store/MSIX update(s) available")
+                } else if msix_remaining > 0 {
+                    format!("{msix_remaining} Store/MSIX update(s) available")
                 } else {
                     "Store/MSIX & VCLibs runtimes current".into()
                 },
-                available: msix_avail.saturating_sub(msix_applied),
+                available: msix_remaining,
                 applied_live: msix_applied,
                 staged_running: 0,
             },

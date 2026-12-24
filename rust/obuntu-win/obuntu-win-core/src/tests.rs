@@ -1368,6 +1368,15 @@ Git                          Git.Git                      2.47.0    2.47.1    wi
         &["--custom", "/norestart"]
     );
     assert!(crate::updates::winget_norestart_args("Git.Git").is_empty());
+    assert!(crate::updates::is_winget_upgrade_success_code(Some(0)));
+    assert!(crate::updates::is_winget_upgrade_success_code(Some(3010)));
+    assert!(crate::updates::is_winget_upgrade_success_code(Some(-1_978_335_189)));
+    assert!(!crate::updates::is_winget_upgrade_success_code(Some(1)));
+    assert!(!crate::updates::is_winget_upgrade_success_code(None));
+    assert_eq!(
+        crate::updates::sanitize_stage_dir_name("OpenAI.ChatGPT"),
+        "OpenAI.ChatGPT"
+    );
 
     // 7. WmCommand::HotReload IPC codec roundtrip
     let line = encode_line(&WmCommand::HotReload).expect("encode hotreload");
