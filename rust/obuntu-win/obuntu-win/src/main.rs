@@ -63,6 +63,12 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || has_flag(&args, "-h") || has_flag(&args, "--help") {
         print_help();

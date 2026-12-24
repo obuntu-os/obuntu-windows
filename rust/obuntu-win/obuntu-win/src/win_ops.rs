@@ -2319,6 +2319,12 @@ pub fn configure_shell_mode(mode: &str, bin_dir: &Path, kill_waste_now: bool, dr
             "AutoRestartShell",
             0,
         );
+        // Release Print Screen from Windows Snipping Tool so Obuntu WM binds Print / Shift+Print / Ctrl+Print
+        let _ = reg_set_dword(
+            r"HKCU\Control Panel\Keyboard",
+            "PrintScreenKeyForSnippingEnabled",
+            0,
+        );
         // Register native Rust Flea as per-user directory handler
         let _ = reg_set_sz(
             r"HKCU\Software\Classes\Directory\shell\open\command",
@@ -2354,6 +2360,11 @@ pub fn configure_shell_mode(mode: &str, bin_dir: &Path, kill_waste_now: bool, dr
             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
             "AutoRestartShell",
             1,
+        );
+        let _ = reg_set_dword(
+            r"HKCU\Control Panel\Keyboard",
+            "PrintScreenKeyForSnippingEnabled",
+            0,
         );
         let _ = reg_set_sz(
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
