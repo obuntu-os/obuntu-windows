@@ -276,9 +276,127 @@ fn try_qs_ipc(target: &str, func: &str, args: &[&str]) -> bool {
     success
 }
 
+/// Scans top-level windows belonging to `target_exe` (e.g. `zen.exe`) and rescues any
+/// hidden (`SW_HIDE`) or minimized (`IsIconic`) browser window by uncloaking, showing,
+/// restoring, focusing, and registering it with `obuntu-win-wm`.
+fn rescue_and_focus_running_browser(target_exe: &str) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    struct Ctx {
+        want_exe: String,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut Ctx);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return 1;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(hproc);
+        if !ok || len == 0 {
+            return 1;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe = std::path::Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if exe != ctx.want_exe {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 256];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len.max(0) as usize]);
+        if cls.contains("Hidden")
+            || cls.contains("Remote")
+            || cls.contains("Shadow")
+            || cls.contains("Battery")
+            || cls.contains("Shortcuts")
+            || cls.contains("DeviceInfo")
+            || cls.contains("Compositor")
+        {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if title_len <= 0 {
+            return 1;
+        }
+        ctx.found = Some(hwnd);
+        0
+    }
+
+    let want_exe = std::path::Path::new(target_exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if want_exe.is_empty() {
+        return false;
+    }
+    let mut ctx = Ctx {
+        want_exe,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    let Some(hwnd) = ctx.found else {
+        return false;
+    };
+    unsafe {
+        let cloak_off: BOOL = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK as u32,
+            &cloak_off as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+    let _ = win_ops::send_wm_ipc(&WmCommand::FocusWindow {
+        hwnd: hwnd as usize as u64,
+    });
+    true
+}
+
 fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
     let app = args.first().map(String::as_str).unwrap_or("");
     match app.to_ascii_lowercase().as_str() {
+        "monitor" => {
+            if spawn_gui_detached(std::path::Path::new("btop4win.exe"), &[]) {
+                return Ok(());
+            }
+            if try_qs_ipc("panel", "toggle", &["perf"]) {
+                return Ok(());
+            }
+            let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--perf"]);
+            Ok(())
+        }
         "terminal" | "kitty" | "foot" | "alacritty" => {
             // Check for embedded tool commands like `obuntu-launch terminal --float btop` or `nvim`
             let mut inner: Vec<&str> = Vec::new();
@@ -317,6 +435,11 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             let private = app.eq_ignore_ascii_case("browser-private");
             let cur = obuntu_win_core::theme::default_state_root().join("current");
             if let Some(b) = obuntu_win_core::browsers::resolve_preferred_browser(&cur) {
+                // If an existing browser window was stranded hidden/minimized (e.g. across a WM restart),
+                // uncloak & surface it immediately instead of letting single-instance activation no-op!
+                if !private && rescue_and_focus_running_browser(&b.exe_path) {
+                    return Ok(());
+                }
                 let low = b.exe_path.to_ascii_lowercase();
                 let flag: &[&str] = if !private {
                     &[]
@@ -332,12 +455,21 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             win_ops::smart_open("https://")
         }
         "files" | "flea" => {
-            let bin = obuntu_win_core::theme::default_state_root().join("bin");
-            let exe = if bin.join("flea-gui.exe").is_file() {
-                bin.join("flea-gui.exe")
-            } else {
-                bin.join("obuntu-win-files.exe")
-            };
+            let sys_bin = obuntu_win_core::theme::default_bin_dir();
+            let local_bin = obuntu_win_core::theme::default_state_root().join("bin");
+            let flea_standalone = std::env::var("LOCALAPPDATA")
+                .map(|l| std::path::PathBuf::from(l).join("Flea").join("flea-gui.exe"))
+                .unwrap_or_default();
+            let exe = [
+                sys_bin.join("flea-gui.exe"),
+                flea_standalone,
+                local_bin.join("flea-gui.exe"),
+                sys_bin.join("obuntu-win-files.exe"),
+                local_bin.join("obuntu-win-files.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| local_bin.join("obuntu-win-files.exe"));
             let _ = spawn_gui_detached(&exe, &[]);
             Ok(())
         }

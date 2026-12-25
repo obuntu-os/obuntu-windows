@@ -2721,6 +2721,12 @@ fn drain_pending_ipc_cmds() {
                             rt.manager.focused = Some(hwnd);
                             focus_after = Some(hwnd);
                             need_apply = true;
+                        } else if unsafe { IsWindow(id_to_hwnd(hwnd)) != 0 } {
+                            set_window_cloaked(id_to_hwnd(hwnd), false);
+                            rt.manager.add_window(hwnd);
+                            rt.manager.focused = Some(hwnd);
+                            focus_after = Some(hwnd);
+                            need_apply = true;
                         }
                     }
                 }
@@ -3462,7 +3468,37 @@ pub fn run() -> Result<(), String> {
     spawn_snap_preview_worker();
 
     // Enumerate currently open top-level windows & apply initial tiling
-    unsafe { EnumWindows(Some(enum_windows_cb), 0) };
+    // Rescue any real user app/browser window stranded hidden (SW_HIDE / DWMWA_CLOAK) across a prior WM restart
+    unsafe extern "system" fn rescue_hidden_cb(hwnd: HWND, _: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) != 0 {
+            return 1;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION) == 0 || (style & WS_CHILD) != 0 {
+            return 1;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cl = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let cls = String::from_utf16_lossy(&cls_buf[..cl.max(0) as usize]);
+        if matches!(
+            cls.as_str(),
+            "MozillaWindowClass" | "Chrome_WidgetWin_1" | "Zed::Window" | "CASCADIA_HOSTING_WINDOW_CLASS"
+        ) {
+            let mut tbuf = [0u16; 128];
+            if GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32) > 0 {
+                set_window_cloaked(hwnd, false);
+            }
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(Some(rescue_hidden_cb), 0);
+        EnumWindows(Some(enum_windows_cb), 0);
+    }
 
     // Restore saved workspaces if we were just spawned by an atomic binary hot-reload!
     let hotreload_path = default_state_root()
