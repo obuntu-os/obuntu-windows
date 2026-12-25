@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: Obuntu.ObuntuWindows
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Obuntu OS
+PublisherUrl: https://github.com/obuntu-os
+PublisherSupportUrl: https://github.com/obuntu-os/obuntu-windows/issues
+Author: Obuntu OS Contributors
+PackageName: Obuntu for Windows
+PackageUrl: https://github.com/obuntu-os/obuntu-windows
+License: MIT
+LicenseUrl: https://github.com/obuntu-os/obuntu-windows/blob/master/LICENSE
+ShortDescription: Native Rust tiling WM, real Quickshell Qt6/QML desktop shell, real GPUI Flea file manager, zero-WSL Obuntu shims, and safe Windows slimming with full security intact.
+Description: >-
+  Obuntu for Windows brings the Obuntu desktop UX (Hyprland-parity tiling WM,
+  unmodified Quickshell Qt6/QML TopBar/Dock/QuickPanel/App Center/Security Center,
+  real GPUI Flea file manager, and optional zero-WSL Obuntu .deb/command shims)
+  natively to Windows 10/11 while surgically trimming background bloat and keeping
+  Windows Defender, Firewall, UAC, BitLocker, Secure Boot, and Windows Update 100% intact.
+Moniker: obuntu-win
+Tags:
+  - desktop
+  - tiling
+  - window-manager
+  - quickshell
+  - hyprland
+  - flea
+  - debloat
+  - privacy
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

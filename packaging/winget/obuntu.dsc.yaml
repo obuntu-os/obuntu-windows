@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://aka.ms/configuration-dsc-schema/0.2
+# One-command declarative setup for Obuntu for Windows via Microsoft's native `winget configure`
+# Usage: winget configure --file obuntu.dsc.yaml --accept-configuration-agreements
+properties:
+  configurationVersion: 0.2.0
+  resources:
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: obuntuWindows
+      directives:
+        description: Install Obuntu for Windows (system-wide into C:\Program Files\Obuntu)
+        allowPrerelease: false
+      settings:
+        id: Obuntu.ObuntuWindows
+        source: winget
+        ensure: Present
+    - resource: Microsoft.WinGet.DSC/WinGetPackage
+      id: zenBrowser
+      directives:
+        description: Optional privacy-first browser (Zen Browser)
+      settings:
+        id: Zen-Team.Zen-Browser
+        source: winget
+        ensure: Present
+    - resource: PSDscResources/Script
+      id: launchObuntuSetup
+      dependsOn:
+        - obuntuWindows
+      directives:
+        description: Launch Obuntu for Windows interactive setup wizard
+      settings:
+        GetScript: "@{ Result = (Test-Path 'C:\\Program Files\\Obuntu\\bin\\obuntu-win.exe') }"
+        TestScript: "Test-Path \"$env:LOCALAPPDATA\\Obuntu\\current\\theme.json\""
+        SetScript: |
+          $exe = 'C:\Program Files\Obuntu\bin\obuntu-win.exe'
+          if (Test-Path $exe) {
+            Start-Process -FilePath $exe -ArgumentList 'setup'
+          }

@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: Obuntu.ObuntuWindows
+PackageVersion: 0.1.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: inno
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ElevationRequirement: elevatesSelf
+Commands:
+  - obuntu-win
+ReleaseDate: 2026-12-25
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/obuntu-os/obuntu-windows/releases/download/v0.1.0/ObuntuWindows-Setup-v0.1.0-x64.exe
+    InstallerSha256: REPLACE_WITH_ACTUAL_RELEASE_SHA256
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: installer
+ManifestVersion: 1.9.0
