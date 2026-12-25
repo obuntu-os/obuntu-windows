@@ -3467,10 +3467,14 @@ pub fn run() -> Result<(), String> {
     spawn_ipc_server();
     spawn_snap_preview_worker();
 
-    // Enumerate currently open top-level windows & apply initial tiling
-    // Rescue any real user app/browser window stranded hidden (SW_HIDE / DWMWA_CLOAK) across a prior WM restart
+    // Enumerate currently open top-level windows & apply initial tiling.
+    // ONLY rescue windows actually DWM-cloaked (`DWMWA_CLOAKED != 0`) from a prior Obuntu WM
+    // workspace switch. Never blindly `SW_SHOW` uncloaked hidden (`Cloak == 0`) windows:
+    // Electron/Chromium background-startup and tray apps (e.g. ChatGPT / OpenAI.Codex, Discord,
+    // Slack) intentionally keep a hidden `Chrome_WidgetWin_1` window whose D3D/Chromium
+    // compositor children are also hidden — forcing `SW_SHOW` on them opens a blank window!
     unsafe extern "system" fn rescue_hidden_cb(hwnd: HWND, _: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd) != 0 {
+        if !is_cloaked(hwnd) {
             return 1;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
