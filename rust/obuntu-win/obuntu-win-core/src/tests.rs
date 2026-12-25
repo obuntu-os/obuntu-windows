@@ -1727,4 +1727,15 @@ fn boot_optimize_greeter_zero_powershell_and_expanded_service_guards() {
     assert!(OBUNTU_LOCKSCREEN_DWORD_POLICIES.iter().any(|p| p.name == "OEMBackground" && p.value == 1));
     assert!(OBUNTU_LOCKSCREEN_DWORD_POLICIES.iter().any(|p| p.name == "StartupDelayInMSec" && p.value == 0));
     assert_eq!(hex_to_rgb_space_string("#0a0b0e"), "10 11 14");
+
+    // 6. Security: LeastPrivilege watchdog XML & .deb path-traversal rejection
+    let wd_least = build_watchdog_task_xml("Jordan", r"C:\Program Files\Obuntu\bin\obuntu-win-shell.exe", "--supervisor", false);
+    assert!(wd_least.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(crate::linux_compat::validate_safe_deb_member("data.tar.zst").is_ok());
+    assert!(crate::linux_compat::validate_safe_deb_member("../evil.tar").is_err());
+    assert!(crate::linux_compat::validate_safe_archive_entry("./usr/bin/jq").is_ok());
+    assert!(crate::linux_compat::validate_safe_archive_entry("../../Windows/System32/evil.dll").is_err());
+    assert!(crate::linux_compat::validate_safe_archive_entry("/etc/passwd").is_err());
+    assert!(crate::linux_compat::validate_safe_archive_entry("C:/Windows/evil.exe").is_err());
+    assert!(crate::linux_compat::validate_safe_archive_entry("usr/bin/CON.exe").is_err());
 }

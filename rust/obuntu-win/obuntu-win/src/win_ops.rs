@@ -2638,13 +2638,16 @@ pub fn purge_microsoft_edge(force: bool, dry_run: bool) -> Result<(), String> {
 /// completely outside any caller Job Object! Falls back to `schtasks` one-shot or Win32 breakaway.
 pub fn spawn_persistent_supervisor(shell_exe: &Path) {
     // Pure native Task Scheduler 1.2 XML registration via schtasks.exe (0 PowerShell spawns!)
+    // SECURITY: Always run the interactive desktop shell supervisor at `LeastPrivilege`
+    // (Medium Integrity, matching explorer.exe) so apps launched from the Dock/Menu/App Center
+    // NEVER inherit an elevated Administrator token and user-writable `%LOCALAPPDATA%\Obuntu\bin`
+    // can never be abused for silent UAC-free privilege escalation.
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".into());
-    let elevated = crate::win_native::is_current_process_elevated();
     let xml = obuntu_win_core::boot_greeter::build_watchdog_task_xml(
         &user,
         &shell_exe.display().to_string(),
         "--supervisor",
-        elevated,
+        false,
     );
     let ok = crate::win_native::register_scheduled_task_xml("ObuntuWinShellWatchdog", &xml)
         && Command::new("schtasks.exe")

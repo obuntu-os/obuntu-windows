@@ -147,23 +147,57 @@ fn spawn_osd_message(msg: &str) {
         .spawn();
 }
 
+/// Creates a hardened local-only named pipe (`PIPE_REJECT_REMOTE_CLIENTS` + Owner/Admin/SYSTEM
+/// SDDL DACL) so clipboard & notification pipes cannot be accessed remotely or by other users.
+unsafe fn create_hardened_local_pipe(
+    pipe_w: &[u16],
+    max_instances: u32,
+    out_buf: u32,
+    in_buf: u32,
+) -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+
+    let sddl = to_wide("D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)");
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl.as_ptr(),
+        SDDL_REVISION_1,
+        &mut sd,
+        std::ptr::null_mut(),
+    );
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: if ok_sd != 0 { sd } else { std::ptr::null_mut() },
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if ok_sd != 0 { &mut sa as *mut SECURITY_ATTRIBUTES } else { std::ptr::null_mut() };
+    let h = CreateNamedPipeW(
+        pipe_w.as_ptr(),
+        PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        max_instances,
+        out_buf,
+        in_buf,
+        0,
+        sa_ptr,
+    );
+    if !sd.is_null() {
+        LocalFree(sd);
+    }
+    h
+}
+
 /// Tiny RAM-only named pipe server (`\\.\pipe\obuntu-win-clip`) run inside the Top Bar process
 /// so `--clipboard` can browse/redact/wipe the 25-item RAM ring with zero disk persistence.
 fn spawn_clipboard_pipe_server() {
     std::thread::spawn(|| {
         let pipe_w = to_wide(CLIPBOARD_PIPE_NAME);
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4,
-                16384,
-                16384,
-                0,
-                std::ptr::null(),
-            )
-        };
+        let pipe = unsafe { create_hardened_local_pipe(&pipe_w, 4, 16384, 16384) };
         if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
             return;
         }
@@ -286,18 +320,7 @@ fn spawn_notify_pipe_server() {
     std::thread::spawn(|| {
         let mut queue = NotifyQueue::default();
         let pipe_w = to_wide(NOTIFY_PIPE_NAME);
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4,
-                4096,
-                4096,
-                0,
-                std::ptr::null(),
-            )
-        };
+        let pipe = unsafe { create_hardened_local_pipe(&pipe_w, 4, 4096, 4096) };
         if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
             return;
         }

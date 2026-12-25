@@ -90,3 +90,4 @@ jobs:
         with:
           name: obuntu-windows-x64-exes
           path: dist/windows/*.exe
+          retention-days: 1

@@ -15,6 +15,76 @@ use std::path::{Path, PathBuf};
 
 pub const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 
+/// Strictly validates a `.deb` `ar` archive member filename (`control.tar.*`, `data.tar.*`)
+/// against path traversal, drive prefixes, colons, or separators before writing to disk.
+pub fn validate_safe_deb_member(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+    {
+        return Err(format!("unsafe .deb archive member name rejected: '{name}'"));
+    }
+    Ok(())
+}
+
+/// Strictly validates a `tar` entry path inside a `.deb` archive before extraction to `rootfs`.
+/// Blocks `..` traversal, absolute/UNC paths, Windows drive letters, NTFS Alternate Data Streams,
+/// NUL bytes, and reserved DOS device names.
+pub fn validate_safe_archive_entry(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0') || trimmed.contains(':') {
+        return Err(format!("unsafe archive entry rejected (nul/colon): '{trimmed}'"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(format!("unsafe absolute archive entry rejected: '{trimmed}'"));
+    }
+    let norm = trimmed.replace('\\', "/");
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("path traversal entry rejected: '{trimmed}'"));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(format!("reserved Windows device name rejected: '{trimmed}'"));
+        }
+    }
+    Ok(())
+}
+
 /// Canonical Obuntu unified command menu (`obuntu-menu.json`) embedded verbatim from `obuntu-os/obuntu`.
 pub const EMBEDDED_OBUNTU_MENU_JSON: &str =
     include_str!("../../../../upstream/menu/obuntu-menu.json");

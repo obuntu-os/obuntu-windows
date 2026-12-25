@@ -59,6 +59,7 @@ fn wide_slice_to_string(buf: &[u16]) -> String {
 // 1. Native Admin / Elevation Check (Zero PowerShell!)
 // ============================================================================
 
+#[allow(dead_code)]
 pub fn is_current_process_elevated() -> bool {
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0

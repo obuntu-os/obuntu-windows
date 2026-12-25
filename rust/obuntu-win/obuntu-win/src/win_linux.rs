@@ -12,7 +12,8 @@ use crate::win_ops::{
 use obuntu_win_core::linux_compat::{
     build_ar_archive, default_linux_bin_dir, default_rootfs_dir, detect_shebang_interpreter,
     is_elf_binary, load_dpkg_db, lookup_ubuntu_pkg, parse_ar_archive, parse_deb_control,
-    save_dpkg_db, search_ubuntu_pkgs, DebControl, InstalledDeb, NATIVE_LINUX_SHIMS,
+    save_dpkg_db, search_ubuntu_pkgs, validate_safe_archive_entry, validate_safe_deb_member,
+    DebControl, InstalledDeb, NATIVE_LINUX_SHIMS,
 };
 use obuntu_win_core::theme::default_state_root;
 use serde::Serialize;
@@ -238,6 +239,18 @@ fn find_git_usr_bin() -> Option<PathBuf> {
 // 1. Native Rust `.deb` Package Engine (Zero WSL, Zero VM)
 // ============================================================================
 
+fn private_deb_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = default_state_root().join("tmp");
+    std::fs::create_dir_all(&base).map_err(|e| format!("mkdir private tmp: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{prefix}-{}-{ts}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir tmp: {e}"))?;
+    Ok(dir)
+}
+
 pub fn inspect_deb(deb_path: &Path) -> Result<(DebControl, Vec<String>), String> {
     let bytes = std::fs::read(deb_path)
         .map_err(|e| format!("read {}: {e}", deb_path.display()))?;
@@ -250,13 +263,27 @@ pub fn inspect_deb(deb_path: &Path) -> Result<(DebControl, Vec<String>), String>
         .iter()
         .find(|m| m.name.starts_with("data.tar"))
         .ok_or("invalid .deb: missing data.tar.* member")?;
+    validate_safe_deb_member(&ctrl_member.name)?;
+    validate_safe_deb_member(&data_member.name)?;
 
-    let tmp = std::env::temp_dir().join(format!("obuntu-deb-inspect-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("mkdir tmp: {e}"))?;
+    let tmp = private_deb_temp_dir("deb-inspect")?;
 
     let ctrl_arc = tmp.join(&ctrl_member.name);
     std::fs::write(&ctrl_arc, &ctrl_member.data).map_err(|e| e.to_string())?;
+    let ctrl_list = Command::new("tar.exe")
+        .args(["-tf", &ctrl_arc.display().to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(o) = &ctrl_list {
+        if o.status.success() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Err(e) = validate_safe_archive_entry(line) {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+    }
     let ctrl_dir = tmp.join("ctrl");
     std::fs::create_dir_all(&ctrl_dir).map_err(|e| e.to_string())?;
     let tar_ok = Command::new("tar.exe")
@@ -283,11 +310,20 @@ pub fn inspect_deb(deb_path: &Path) -> Result<(DebControl, Vec<String>), String>
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     let files: Vec<String> = match list_out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|l| l.trim().trim_start_matches("./").to_string())
-            .filter(|l| !l.is_empty() && !l.ends_with('/'))
-            .collect(),
+        Ok(o) if o.status.success() => {
+            let mut out = Vec::new();
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Err(e) = validate_safe_archive_entry(line) {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Err(e);
+                }
+                let cleaned = line.trim().trim_start_matches("./").to_string();
+                if !cleaned.is_empty() && !cleaned.ends_with('/') {
+                    out.push(cleaned);
+                }
+            }
+            out
+        }
         _ => Vec::new(),
     };
 
@@ -307,16 +343,30 @@ pub fn install_deb_into(deb_path: &Path, rootfs: &Path, linux_bin: &Path) -> Res
         .iter()
         .find(|m| m.name.starts_with("data.tar"))
         .ok_or("invalid .deb: missing data.tar.* member")?;
+    validate_safe_deb_member(&ctrl_member.name)?;
+    validate_safe_deb_member(&data_member.name)?;
 
-    let tmp = std::env::temp_dir().join(format!("obuntu-deb-inst-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let tmp = private_deb_temp_dir("deb-inst")?;
     std::fs::create_dir_all(rootfs).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(linux_bin).map_err(|e| e.to_string())?;
 
-    // Extract control metadata
+    // Extract control metadata (pre-validated against path traversal)
     let ctrl_arc = tmp.join(&ctrl_member.name);
     std::fs::write(&ctrl_arc, &ctrl_member.data).map_err(|e| e.to_string())?;
+    let ctrl_list = Command::new("tar.exe")
+        .args(["-tf", &ctrl_arc.display().to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(o) = &ctrl_list {
+        if o.status.success() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if let Err(e) = validate_safe_archive_entry(line) {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+    }
     let ctrl_dir = tmp.join("ctrl");
     std::fs::create_dir_all(&ctrl_dir).map_err(|e| e.to_string())?;
     let _ = Command::new("tar.exe")
@@ -328,7 +378,7 @@ pub fn install_deb_into(deb_path: &Path, rootfs: &Path, linux_bin: &Path) -> Res
         .unwrap_or_else(|_| String::from_utf8_lossy(&ctrl_member.data).to_string());
     let control = parse_deb_control(&ctrl_text);
 
-    // Extract data.tar.* directly into rootfs using native Windows tar.exe (libarchive)
+    // Pre-validate every data.tar.* entry BEFORE extracting into rootfs!
     let data_arc = tmp.join(&data_member.name);
     std::fs::write(&data_arc, &data_member.data).map_err(|e| e.to_string())?;
 
@@ -337,11 +387,17 @@ pub fn install_deb_into(deb_path: &Path, rootfs: &Path, linux_bin: &Path) -> Res
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("tar list failed: {e}"))?;
-    let installed_files: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
-        .lines()
-        .map(|l| l.trim().trim_start_matches("./").to_string())
-        .filter(|l| !l.is_empty() && !l.ends_with('/'))
-        .collect();
+    let mut installed_files = Vec::new();
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        if let Err(e) = validate_safe_archive_entry(line) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        let cleaned = line.trim().trim_start_matches("./").to_string();
+        if !cleaned.is_empty() && !cleaned.ends_with('/') {
+            installed_files.push(cleaned);
+        }
+    }
 
     let ext = Command::new("tar.exe")
         .args(["-xf", &data_arc.display().to_string(), "-C", &rootfs.display().to_string()])
