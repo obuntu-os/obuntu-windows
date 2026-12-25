@@ -71,7 +71,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows_sys::Win32::System::Power::{
+    GetSystemPowerStatus, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    ES_SYSTEM_REQUIRED, SYSTEM_POWER_STATUS,
+};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::SystemInformation::{
@@ -316,6 +319,143 @@ fn send_clip_pipe(req: &ClipPipeRequest) -> Option<ClipPipeResponse> {
 /// Lightweight local notification pipe server (`\\.\pipe\obuntu-win-notify`) run inside
 /// `--supervisor`, replacing `WpnService` / `WpnUserService` / Action Center toasts with
 /// zero cloud push telemetry.
+fn collect_running_procs_and_windows() -> (Vec<String>, Vec<String>) {
+    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, IsWindowVisible,
+    };
+
+    let mut procs = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                if len > 0 {
+                    procs.push(String::from_utf16_lossy(&entry.szExeFile[..len]));
+                }
+                if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snap) };
+    }
+
+    let mut titles: Vec<String> = Vec::new();
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let out = &mut *(lparam as *mut Vec<String>);
+        let tlen = GetWindowTextLengthW(hwnd);
+        if tlen > 0 && tlen < 512 {
+            let mut buf = vec![0u16; (tlen + 1) as usize];
+            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if got > 0 {
+                out.push(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+        let mut cbuf = [0u16; 128];
+        let clen = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        if clen > 0 {
+            out.push(String::from_utf16_lossy(&cbuf[..clen as usize]));
+        }
+        1
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), &mut titles as *mut Vec<String> as LPARAM);
+    }
+    (procs, titles)
+}
+
+/// Dedicated low-overhead kernel Keep-Awake thread inside `obuntu-win-shell --supervisor`.
+///
+/// Holds `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` while any app
+/// listed in `~/.config/obuntu/keep-awake-apps.conf` (e.g. `T3 Code`, `T3 Chat`,
+/// `com.t3tools.T3Code`) is open on AC power (or always if configured), while keeping
+/// CE+ display turn-off and screen lock intact unless `keep-awake-no-lock` is opted in.
+fn spawn_keep_awake_watcher() {
+    std::thread::spawn(|| {
+        let paths = obuntu_win_core::awake::AwakePaths::default_paths();
+        let _ = paths.ensure_defaults();
+        let ev_w = to_wide(obuntu_win_core::awake::AWAKE_SYNC_EVENT_NAME);
+        let sync_ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, ev_w.as_ptr()) };
+        let mut last_flags: u32 = 0;
+
+        loop {
+            let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+            let on_ac = if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
+                // ACLineStatus == 1 (Online) OR BatteryFlag == 128 (desktop with no battery)
+                sps.ACLineStatus == 1 || (sps.BatteryFlag & 128) != 0
+            } else {
+                true
+            };
+            let mode = paths.read_mode();
+            let force = paths.is_force_on();
+            let keep_display = paths.is_keep_display();
+            let rules = paths.read_rules();
+
+            // Skip process/window scan completely when no rules and not forced (0.00% CPU!)
+            let (procs, titles) = if !force && !rules.is_empty() && (mode == obuntu_win_core::awake::AwakeMode::Always || on_ac) {
+                collect_running_procs_and_windows()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let status = obuntu_win_core::awake::evaluate_policy(
+                mode,
+                on_ac,
+                force,
+                keep_display,
+                &rules,
+                &procs,
+                &titles,
+                &paths.apps_file,
+            );
+
+            let desired_flags = if status.active {
+                let mut f = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;
+                if status.keep_display {
+                    f |= ES_DISPLAY_REQUIRED;
+                }
+                f
+            } else {
+                ES_CONTINUOUS
+            };
+
+            if desired_flags != last_flags || status.active {
+                // Re-assert ES_CONTINUOUS | ES_SYSTEM_REQUIRED on this dedicated thread so the
+                // Windows Kernel Power Manager continuously prevents idle sleep while active.
+                unsafe {
+                    let _ = SetThreadExecutionState(desired_flags);
+                }
+                last_flags = desired_flags;
+            }
+
+            if status.active {
+                paths.write_active_label(Some(&status.label));
+            } else {
+                paths.write_active_label(None);
+            }
+
+            if !sync_ev.is_null() {
+                unsafe {
+                    let _ = WaitForSingleObject(sync_ev, 3000);
+                }
+            } else {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        }
+    });
+}
+
 fn spawn_notify_pipe_server() {
     std::thread::spawn(|| {
         let mut queue = NotifyQueue::default();
@@ -2647,6 +2787,8 @@ pub fn run_supervisor() -> Result<(), String> {
 
     // Start the local notification pipe listener (replaces WpnService / Action Center)
     spawn_notify_pipe_server();
+    // Start the native kernel Keep-Awake watcher (SetThreadExecutionState + ~/.config/obuntu/keep-awake-apps.conf)
+    spawn_keep_awake_watcher();
     seed_quickshell_runtime_files();
 
     // Start the native Wallpaper surface (hyprpaper twin), plus REAL Obuntu Quickshell (all .qml files!).

@@ -1837,54 +1837,332 @@ fn handle_obuntu_setup(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_obuntu_awake(args: &[String]) -> Result<(), String> {
-    let p = obuntu_win_core::theme::default_state_root().join("state/awake.active");
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    let active = p.is_file();
-    let set_power_awake = |on: bool| {
-        let mon = if on { "0" } else { "15" };
-        let stby = if on { "0" } else { "30" };
-        let _ = Command::new("powercfg.exe")
-            .args(["/change", "monitor-timeout-ac", mon])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = Command::new("powercfg.exe")
-            .args(["/change", "standby-timeout-ac", stby])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+fn signal_awake_watcher() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let name: Vec<u16> = std::ffi::OsStr::new(obuntu_win_core::awake::AWAKE_SYNC_EVENT_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if !h.is_null() {
+        unsafe {
+            let _ = SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+fn eval_live_awake_status(
+    paths: &obuntu_win_core::awake::AwakePaths,
+) -> obuntu_win_core::awake::AwakeStatus {
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
-    let next = match sub {
-        "on" => {
-            if let Some(par) = p.parent() {
-                let _ = std::fs::create_dir_all(par);
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+
+    let _ = paths.ensure_defaults();
+    let mut sps: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    let on_ac = if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
+        sps.ACLineStatus == 1 || (sps.BatteryFlag & 128) != 0
+    } else {
+        true
+    };
+    let mode = paths.read_mode();
+    let force = paths.is_force_on();
+    let keep_display = paths.is_keep_display();
+    let rules = paths.read_rules();
+
+    let mut procs = Vec::new();
+    let mut titles = Vec::new();
+    if !force
+        && !rules.is_empty()
+        && (mode == obuntu_win_core::awake::AwakeMode::Always || on_ac)
+    {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    if len > 0 {
+                        procs.push(String::from_utf16_lossy(&entry.szExeFile[..len]));
+                    }
+                    if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                        break;
+                    }
+                }
             }
-            let _ = std::fs::write(&p, "manual\n");
-            set_power_awake(true);
-            true
+            unsafe { CloseHandle(snap) };
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let out = &mut *(lparam as *mut Vec<String>);
+            let tlen = GetWindowTextLengthW(hwnd);
+            if tlen > 0 && tlen < 512 {
+                let mut buf = vec![0u16; (tlen + 1) as usize];
+                let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if got > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..got as usize]));
+                }
+            }
+            let mut cbuf = [0u16; 128];
+            let clen = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+            if clen > 0 {
+                out.push(String::from_utf16_lossy(&cbuf[..clen as usize]));
+            }
+            1
+        }
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), &mut titles as *mut Vec<String> as LPARAM);
+        }
+    }
+
+    let status = obuntu_win_core::awake::evaluate_policy(
+        mode,
+        on_ac,
+        force,
+        keep_display,
+        &rules,
+        &procs,
+        &titles,
+        &paths.apps_file,
+    );
+    if status.active {
+        paths.write_active_label(Some(&status.label));
+    } else {
+        paths.write_active_label(None);
+    }
+    status
+}
+
+pub fn handle_obuntu_awake(args: &[String]) -> Result<(), String> {
+    let paths = obuntu_win_core::awake::AwakePaths::default_paths();
+    paths.ensure_defaults()?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let short = args.iter().any(|a| a == "--short");
+    let pos: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let sub = pos.first().copied().unwrap_or("status");
+
+    match sub {
+        "add" => {
+            let app = pos.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            let added = paths.add_rule(&app)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if added {
+                let _ = crate::win_ops::send_local_notification(
+                    "Keep-Awake Added",
+                    &format!("'{}' will keep this PC awake ({} mode; screen still locks)", app.trim(), st.mode),
+                    obuntu_win_core::subsystems::NotifyUrgency::Normal,
+                );
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else if added {
+                println!("Added '{}' to {}", app.trim(), paths.apps_file.display());
+            } else {
+                println!("'{}' is already in {}", app.trim(), paths.apps_file.display());
+            }
+        }
+        "remove" | "rm" => {
+            let app = pos.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            let removed = paths.remove_rule(&app)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if removed {
+                let _ = crate::win_ops::send_local_notification(
+                    "Keep-Awake Removed",
+                    &format!("Removed '{}' from Keep-Awake list", app.trim()),
+                    obuntu_win_core::subsystems::NotifyUrgency::Normal,
+                );
+            }
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else if removed {
+                println!("Removed '{}'", app.trim());
+            } else {
+                println!("'{}' was not in {}", app.trim(), paths.apps_file.display());
+            }
+        }
+        "force" => {
+            let act = pos.get(1).copied().unwrap_or("toggle");
+            let next = match act {
+                "on" => true,
+                "off" => false,
+                _ => !paths.is_force_on(),
+            };
+            paths.set_force(next)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            let msg = if next {
+                "Manual Stay-Awake ON (screen still locks for CE+)"
+            } else {
+                "Manual Stay-Awake OFF (automatic app rules active)"
+            };
+            let _ = crate::win_ops::send_local_notification(
+                "Keep-Awake",
+                msg,
+                obuntu_win_core::subsystems::NotifyUrgency::Normal,
+            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!("{msg}");
+            }
+        }
+        "on" => {
+            paths.set_force(true)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!("Keep-Awake manual override ON");
+            }
         }
         "off" => {
-            let _ = std::fs::remove_file(&p);
-            set_power_awake(false);
-            false
-        }
-        "force" | "toggle" | "menu" => {
-            if active {
-                let _ = std::fs::remove_file(&p);
-                set_power_awake(false);
-                false
+            paths.set_force(false)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
             } else {
-                if let Some(par) = p.parent() {
-                    let _ = std::fs::create_dir_all(par);
-                }
-                let _ = std::fs::write(&p, "manual\n");
-                set_power_awake(true);
-                true
+                println!("Keep-Awake manual override OFF");
             }
         }
-        _ => active,
-    };
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", serde_json::json!({ "active": next }));
+        "toggle" | "menu" => {
+            let next = !paths.is_force_on();
+            paths.set_force(next)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            let msg = if next {
+                "Manual Stay-Awake ON (screen still locks for CE+)"
+            } else if let Some(ref r) = st.reason {
+                return {
+                    let note = format!("Manual override OFF; still staying awake for '{r}'");
+                    let _ = crate::win_ops::send_local_notification(
+                        "Keep-Awake",
+                        &note,
+                        obuntu_win_core::subsystems::NotifyUrgency::Normal,
+                    );
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!("{note}");
+                    }
+                    Ok(())
+                };
+            } else {
+                "Stay-Awake OFF (normal sleep enabled)"
+            };
+            let _ = crate::win_ops::send_local_notification(
+                "Keep-Awake",
+                msg,
+                obuntu_win_core::subsystems::NotifyUrgency::Normal,
+            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!("{msg}");
+            }
+        }
+        "mode" => {
+            let m = pos.get(1).copied().unwrap_or("ac");
+            if m != "ac" && m != "always" {
+                return Err("Mode must be 'ac' or 'always'".into());
+            }
+            paths.set_mode(obuntu_win_core::awake::AwakeMode::parse(m))?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            let _ = crate::win_ops::send_local_notification(
+                "Keep-Awake Mode",
+                &format!("Set to: {m} (AC-only recommended for laptops)"),
+                obuntu_win_core::subsystems::NotifyUrgency::Normal,
+            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!("Keep-Awake mode set to '{m}'");
+            }
+        }
+        "display" | "lock" => {
+            let act = pos.get(1).copied().unwrap_or("toggle");
+            // `lock off` or `display on` -> keep_display = true
+            let next = match (sub, act) {
+                ("lock", "off") | ("display", "on") => true,
+                ("lock", "on") | ("display", "off") => false,
+                _ => !paths.is_keep_display(),
+            };
+            paths.set_keep_display(next)?;
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else {
+                println!(
+                    "Keep-Awake display lock: {}",
+                    if next { "OFF (screen stays awake)" } else { "ON (CE+ screen lock active)" }
+                );
+            }
+        }
+        "sync" => {
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            }
+        }
+        "list" | "status" | _ => {
+            let st = eval_live_awake_status(&paths);
+            signal_awake_watcher();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+            } else if short {
+                if !st.label.is_empty() {
+                    println!("{}", st.label);
+                }
+            } else {
+                println!(
+                    "State: {}",
+                    if st.active {
+                        format!("ACTIVE ({})", st.label)
+                    } else {
+                        "idle".to_string()
+                    }
+                );
+                println!(
+                    "Mode:  {} | AC power: {} | Screen lock: {}",
+                    st.mode,
+                    if st.on_ac { "yes" } else { "no" },
+                    if st.keep_display { "off" } else { "enforced (CE+)" }
+                );
+                println!("Rules ({}):", st.apps_file);
+                if st.rules.is_empty() {
+                    println!("  (none — add with `obuntu-win awake add \"T3 Code\"`)");
+                } else {
+                    for r in &st.rules {
+                        println!("  - {r}");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

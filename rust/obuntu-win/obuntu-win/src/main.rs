@@ -481,6 +481,27 @@ fn main() {
                 println!("[linux] print {sub} (on-demand Print Spooler toggle) runs on Windows");
             }
         }
+        "awake" => {
+            let sub_args = if args.len() > 1 { &args[1..] } else { &[] };
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_qml_bridge::handle_obuntu_awake(sub_args) {
+                    eprintln!("awake error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let paths = obuntu_win_core::awake::AwakePaths::default_paths();
+                let _ = paths.ensure_defaults();
+                println!(
+                    "[linux] awake ({:?}) uses {} (mode={})",
+                    sub_args,
+                    paths.apps_file.display(),
+                    paths.read_mode().as_str()
+                );
+            }
+        }
         "notify" => {
             let urgency_str = flag_val(&args, "--urgency").unwrap_or_else(|| "normal".into());
             let urgency = obuntu_win_core::subsystems::NotifyUrgency::parse(&urgency_str);
