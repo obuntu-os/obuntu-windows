@@ -45,7 +45,7 @@ foreach ($f in @("Obuntu.ObuntuWindows.yaml", "Obuntu.ObuntuWindows.installer.ya
     $txt = $txt -replace '(?m)^ReleaseDate: .*$', "ReleaseDate: $Today"
     $txt = $txt -replace 'releases/download/v[^/]+/ObuntuWindows-Setup-v[^-]+-x64\.exe', "releases/download/v$Version/ObuntuWindows-Setup-v$Version-x64.exe"
     $txt = $txt -replace '(?m)^    InstallerSha256: .*$', "    InstallerSha256: $Sha"
-    Set-Content -Path $p -Value $txt -NoNewline -Encoding UTF8
+    [System.IO.File]::WriteAllText($p, $txt, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 $Winget = Get-Command winget.exe -ErrorAction SilentlyContinue

@@ -18,7 +18,7 @@ ReleaseDate: 2026-12-25
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/obuntu-os/obuntu-windows/releases/download/v0.1.0/ObuntuWindows-Setup-v0.1.0-x64.exe
-    InstallerSha256: REPLACE_WITH_ACTUAL_RELEASE_SHA256
+    InstallerSha256: 04CDCC94BAC57F5D36AC7146339AA0E1F93207E358B12EEAAC5CEE82F9597337
     InstallerSwitches:
       Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
       SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
