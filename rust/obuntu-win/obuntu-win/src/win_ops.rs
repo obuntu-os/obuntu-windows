@@ -2894,11 +2894,23 @@ pub fn run_privacy_and_hardening(skip_hardening: bool, dry_run: bool) -> Result<
 }
 
 pub fn install_native_binaries(dry_run: bool) -> Result<PathBuf, String> {
-    let bin_dir = default_state_root().join("bin");
     let cur_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
+    // If already installed system-wide in Admin-owned `C:\Program Files\Obuntu\bin`, keep
+    // running from that read-only directory instead of copying into user-writable %LOCALAPPDATA%.
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let sys_bin = PathBuf::from(pf).join("Obuntu").join("bin");
+        if cur_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&sys_bin.to_string_lossy())
+            || (sys_bin.join("obuntu-win.exe").is_file() && sys_bin.join("obuntu-win-shell.exe").is_file())
+        {
+            return Ok(sys_bin);
+        }
+    }
+    let bin_dir = default_state_root().join("bin");
 
     let bins = [
         "obuntu-win.exe",

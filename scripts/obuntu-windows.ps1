@@ -74,6 +74,7 @@ param(
     [switch]$InstallTailscale,
     [switch]$InstallOllama,
     [switch]$WithObuntuLinux,
+    [switch]$UndoObuntuLinux,
     [switch]$PurgeWsl,
     [switch]$CreateRestorePoint,
 
@@ -269,8 +270,15 @@ $optDeepDisk  = $true
 $optPackages  = [bool]$InstallExtraPackages -and (-not $SkipPackages)
 $optTailscale = [bool]$InstallTailscale
 $optOllama    = [bool]$InstallOllama
-$optObuntuLin = [bool]$WithObuntuLinux
+$debStateFile = Join-Path $env:LOCALAPPDATA "Obuntu\current\obuntu-native.json"
+$debInstalledNow = Test-Path $debStateFile
+$optObuntuLin = if ($UndoObuntuLinux) { $false } elseif ($WithObuntuLinux) { $true } else { $debInstalledNow }
 $optPurgeWsl  = [bool]$PurgeWsl
+
+if ($UndoObuntuLinux -and $RustExe) {
+    & $RustExe linux undo $(if ($DryRun) { "--dry-run" })
+    exit $LASTEXITCODE
+}
 
 $browserList = @("auto", "zen", "brave", "firefox", "librewolf", "vivaldi", "chromium", "chrome", "keep-edge")
 $themeList   = @("obuntu-obsidian", "tokyo-night", "catppuccin-mocha", "nord", "gruvbox-dark", "dracula", "rose-pine", "everforest-dark", "kanagawa", "solarized-dark")
@@ -295,7 +303,7 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
             @{ Kind = "cycle"; Key = "shell";    Label = "Shell Mode    [< / >]: $ShellMode (replace = Explorer-free, overlay = keep Explorer)"; Val = $true }
             @{ Kind = "cycle"; Key = "browser";  Label = "Browser       [< / >]: $($browserList[$bIdx]) (Edge purged once alternative verified)"; Val = $true }
             @{ Kind = "cycle"; Key = "theme";    Label = "Obuntu Theme  [< / >]: $($themeList[$tIdx])"; Val = $true }
-            @{ Kind = "bool"; Key = "obuntulin"; Label = "Optional: Native zero-WSL Obuntu .deb & command layer (0 MB VM, opt-in)"; Val = $optObuntuLin }
+            @{ Kind = "bool"; Key = "obuntulin"; Label = "Optional: Native zero-WSL Obuntu .deb & CLI layer (OFF by default — undo anytime with [L])"; Val = $optObuntuLin }
             @{ Kind = "bool"; Key = "purgewsl";  Label = "Optional: Remove WSL2 / VirtualMachinePlatform hypervisor overhead"; Val = $optPurgeWsl }
             @{ Kind = "bool"; Key = "packages";  Label = "Optional: Install extra CLI tools via winget (OFF by default — zero extra installs)"; Val = $optPackages }
             @{ Kind = "bool"; Key = "tailscale"; Label = "Optional: Install Tailscale Mesh VPN"; Val = $optTailscale }
@@ -326,7 +334,7 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
         Write-Host ""
         if ($useRawKeys) {
             Write-Host "  [Up/Down] Move   [Space] Toggle   [Left/Right] Cycle   [G] Native GUI App" -ForegroundColor DarkCyan
-            Write-Host "  [A] Apply Now    [D] Dry-Run      [U] Audit            [R] Restore Explorer  [Q] Quit" -ForegroundColor DarkCyan
+            Write-Host "  [A] Apply Now    [D] Dry-Run      [U] Audit   [L] Undo .deb   [R] Restore Explorer  [Q] Quit" -ForegroundColor DarkCyan
             $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
             $vk  = $key.VirtualKeyCode
             $ch  = [char]::ToLowerInvariant($key.Character)
@@ -369,6 +377,12 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
                 Read-Host "Press Enter to return to TUI" | Out-Null
                 continue
             }
+            if ($ch -eq 'l') {
+                if ($RustExe) { & $RustExe linux undo } else { Write-Warning "obuntu-win.exe not found." }
+                $optObuntuLin = $false
+                Read-Host "Press Enter to return to TUI" | Out-Null
+                continue
+            }
             if ($ch -eq 'r') {
                 if ($RustExe) { & $RustExe shell restore } else { Restore-ObuntuShellOnly }
                 return
@@ -377,7 +391,7 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
             if ($ch -eq 'a') { break }
             if ($ch -eq 'q' -or $vk -eq 27) { Write-Host "Cancelled."; return }
         } else {
-            $ans = Read-Host "Toggle 1-13, [g] Native GUI App, [a] Apply, [d] Dry-run, [r] Restore Explorer, or [q] Quit"
+            $ans = Read-Host "Toggle 1-13, [g] Native GUI App, [l] Undo .deb, [a] Apply, [d] Dry-run, [r] Restore Explorer, or [q] Quit"
             switch ($ans.ToLowerInvariant()) {
                 "1"  { $optDebloat   = -not $optDebloat }
                 "2"  { $optPrivacy   = -not $optPrivacy }
@@ -393,6 +407,7 @@ if (-not $Defaults -and [Environment]::UserInteractive) {
                 "12" { $optTailscale = -not $optTailscale }
                 "13" { $optOllama    = -not $optOllama }
                 "g"  { if ($RustExe) { & $RustExe setup --gui; return } }
+                "l"  { if ($RustExe) { & $RustExe linux undo }; $optObuntuLin = $false }
                 "r"  { if ($RustExe) { & $RustExe shell restore } else { Restore-ObuntuShellOnly }; return }
                 "d"  { $DryRun = $true; break }
                 "a"  { break }
@@ -412,6 +427,7 @@ if ($RustExe -and -not $optPackages) {
     if ($KeepXbox)     { $applyArgs += "--keep-xbox" }
     if ($KeepOneDrive) { $applyArgs += "--keep-onedrive" }
     if ($optObuntuLin) { $applyArgs += "--with-linux" }
+    elseif ($debInstalledNow) { $applyArgs += "--without-linux" }
     if ($optPurgeWsl)  { $applyArgs += "--purge-wsl" }
     if ($DryRun)       { $applyArgs += "--dry-run" }
     & $RustExe @applyArgs

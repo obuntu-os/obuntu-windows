@@ -62,6 +62,7 @@ enum SetupAction {
     RunDryRun,
     RunApply,
     RunAudit,
+    UndoDeb,
     RunRestore,
     OpenTui,
 }
@@ -261,6 +262,11 @@ fn build_commands_from_state(st: &SetupState, dry_run: bool) -> Vec<Vec<String>>
     }
     if st.options[6].checked {
         apply_args.push("--with-linux".into());
+    } else if obuntu_win_core::theme::default_state_root()
+        .join("current/obuntu-native.json")
+        .is_file()
+    {
+        apply_args.push("--without-linux".into());
     }
     if st.options[7].checked {
         apply_args.push("--purge-wsl".into());
@@ -320,6 +326,7 @@ fn trigger_action(hwnd: HWND, action: SetupAction) {
                 SetupAction::RunDryRun => Some(("Dry-Run Preview", build_commands_from_state(&st, true))),
                 SetupAction::RunApply => Some(("Apply Obuntu for Windows", build_commands_from_state(&st, false))),
                 SetupAction::RunAudit => Some(("System & Security Audit", vec![vec!["audit".into()], vec!["doctor".into()]])),
+                SetupAction::UndoDeb => Some(("Undo Optional .deb Support", vec![vec!["linux".into(), "undo".into()]])),
                 SetupAction::RunRestore => Some(("Restore Explorer Shell", vec![vec!["shell".into(), "restore".into()]])),
                 SetupAction::OpenTui => {
                     let cli = sibling_exe("obuntu-win.exe");
@@ -429,6 +436,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 }
                 0x44 => trigger_action(hwnd, SetupAction::RunDryRun),
                 0x41 => trigger_action(hwnd, SetupAction::RunApply),
+                0x4C => trigger_action(hwnd, SetupAction::UndoDeb),
                 0x52 => trigger_action(hwnd, SetupAction::RunRestore),
                 0x54 => trigger_action(hwnd, SetupAction::OpenTui),
                 _ => {}
@@ -554,14 +562,15 @@ unsafe extern "system" fn setup_wnd_proc(
                     // Action Buttons Row
                     let btn_y = y + 6;
                     let btn_h = 34;
-                    let btns: [(&str, SetupAction, bool, bool); 5] = [
+                    let btns: [(&str, SetupAction, bool, bool); 6] = [
                         ("Apply Selected", SetupAction::RunApply, true, false),
                         ("Preview Dry-Run", SetupAction::RunDryRun, false, false),
                         ("Audit & Doctor", SetupAction::RunAudit, false, false),
+                        ("Undo .deb", SetupAction::UndoDeb, false, false),
                         ("Restore Explorer", SetupAction::RunRestore, false, true),
                         ("Open TUI", SetupAction::OpenTui, false, false),
                     ];
-                    let btn_w = (w - 40 - 32) / 5;
+                    let btn_w = (w - 40 - 40) / 6;
                     SelectObject(hdc, f_btn as _);
                     for (i, (lbl, act, is_primary, is_danger)) in btns.iter().enumerate() {
                         let bx = 20 + i as i32 * (btn_w + 8);
@@ -690,9 +699,11 @@ pub fn run_setup_app() -> Result<(), String> {
             checked: true,
         },
         SetupOption {
-            label: "Optional: Enable Zero-VM Obuntu Native Layer (obuntu / apt / dpkg / systemctl)",
-            detail: "37 native Windows shims & .deb engine with 0 MB vmmemWSL (off by default — opt-in)",
-            checked: false,
+            label: "Optional: Enable Zero-VM Obuntu .deb & CLI Layer (obuntu / apt / dpkg / systemctl)",
+            detail: "Opt-in (OFF by default) — uncheck & Apply or click 'Undo .deb' [L] anytime to remove cleanly",
+            checked: obuntu_win_core::theme::default_state_root()
+                .join("current/obuntu-native.json")
+                .is_file(),
         },
         SetupOption {
             label: "Optional: Purge WSL2 / VirtualMachinePlatform Hypervisor",

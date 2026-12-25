@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addpath"; Description: "Add Obuntu for Windows CLI to system PATH"; Flags: checkedonce
+Name: "debsupport"; Description: "Optional: Enable native zero-WSL Obuntu .deb & CLI shims (undo anytime via 'obuntu-win linux undo')"; Flags: unchecked
 Name: "launchsetup"; Description: "Launch interactive Obuntu Setup wizard after install"; Flags: unchecked
 
 [Files]
@@ -62,10 +63,12 @@ Name: "{autoprograms}\{#MyAppName}\Obuntu Doctor"; Filename: "{app}\bin\{#MyAppE
 Name: "{autoprograms}\{#MyAppName}\Restore Windows Explorer"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"
 
 [Run]
+Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux enable"; Flags: runhidden waituntilterminated; Tasks: debsupport
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open Obuntu for Windows Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
 
 [UninstallRun]
-; Always restore default explorer.exe shell before removing binaries!
+; Always cleanly undo optional .deb shims & restore default explorer.exe shell before removing binaries!
+Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux undo"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuUndoDeb"
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuRestoreExplorer"
 
 [Code]

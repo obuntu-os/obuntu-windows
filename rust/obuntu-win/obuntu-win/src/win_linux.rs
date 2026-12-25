@@ -177,10 +177,38 @@ pub fn enable_obuntu_native(also_purge_wsl: bool, dry_run: bool) -> Result<(), S
     Ok(())
 }
 
-/// Cleanly disables the Obuntu Native Layer and removes `linux-bin` from User PATH.
-pub fn disable_obuntu_native() -> Result<(), String> {
+/// Cleanly disables and undoes the optional Obuntu `.deb` & zero-WSL Native Layer at any time:
+/// removes all shims from `linux-bin`, removes `linux-bin` from User PATH, broadcasts
+/// `WM_SETTINGCHANGE`, removes `current/obuntu-native.json`, and (unless `keep_packages` is true)
+/// removes the local `rootfs` directory. Never touches existing WSL2 distros.
+pub fn disable_obuntu_native(keep_packages: bool, dry_run: bool) -> Result<(), String> {
+    let bin_dir = default_linux_bin_dir();
+    let rootfs = default_rootfs_dir();
+    let marker = default_state_root().join("current/obuntu-native.json");
+
+    if dry_run {
+        println!("[dry-run] Would remove all Obuntu .deb/CLI shims from {}", bin_dir.display());
+        println!("[dry-run] Would remove {} from User PATH", bin_dir.display());
+        if !keep_packages {
+            println!("[dry-run] Would remove Obuntu .deb rootfs {}", rootfs.display());
+        }
+        println!("[dry-run] Would remove {}", marker.display());
+        return Ok(());
+    }
+
     remove_linux_shims()?;
-    let bin_str = default_linux_bin_dir().display().to_string();
+    // Also remove any extra `.deb`-installed shims and delete the empty linux-bin directory
+    if let Ok(rd) = std::fs::read_dir(&bin_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&bin_dir);
+
+    let bin_str = bin_dir.display().to_string();
     let cur_path = reg_query_sz(r"HKCU\Environment", "Path").unwrap_or_default();
     let filtered: Vec<&str> = cur_path
         .split(';')
@@ -188,8 +216,15 @@ pub fn disable_obuntu_native() -> Result<(), String> {
         .collect();
     let _ = reg_set_sz(r"HKCU\Environment", "Path", &filtered.join(";"));
     broadcast_env_change();
-    let _ = std::fs::remove_file(default_state_root().join("current/obuntu-native.json"));
-    println!("[obuntu-native] Disabled cleanly (User PATH cleaned).");
+
+    if !keep_packages && rootfs.exists() {
+        let _ = std::fs::remove_dir_all(&rootfs);
+    }
+    let _ = std::fs::remove_file(&marker);
+    println!(
+        "[obuntu-native] Undone & disabled cleanly (shims removed, User PATH cleaned{}). Re-enable anytime with `obuntu-win linux enable`.",
+        if keep_packages { ", packages kept" } else { ", rootfs removed" }
+    );
     Ok(())
 }
 
@@ -506,7 +541,7 @@ pub fn remove_deb_from(pkg_name: &str, rootfs: &Path, linux_bin: &Path) -> Resul
 
 pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
     let bin_dir = default_linux_bin_dir();
-    let obuntu_exe = default_state_root().join("bin").join("obuntu-win.exe");
+    let obuntu_exe = obuntu_win_core::theme::default_bin_dir().join("obuntu-win.exe");
     let exe_str = if obuntu_exe.is_file() {
         obuntu_exe.display().to_string()
     } else {
@@ -533,13 +568,31 @@ pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
     if std::fs::read_to_string(&menu_path).ok().as_deref() != Some(menu_json.as_str()) {
         let _ = std::fs::write(&menu_path, &menu_json);
     }
+    let exe_path = if obuntu_exe.is_file() {
+        obuntu_exe.clone()
+    } else {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("obuntu-win.exe"))
+    };
     let exe_posix = exe_str.replace('\\', "/");
     let mut count = 0usize;
+    let mut hardlinked = 0usize;
     for &(shim, target) in NATIVE_LINUX_SHIMS {
-        // 1. Windows PowerShell / CMD shim (`<shim>.cmd`)
-        let path = bin_dir.join(format!("{shim}.cmd"));
-        let body = format!("@echo off\r\n\"{exe_str}\" linux cmd {target} %*\r\n");
-        std::fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        // 1. Prefer zero-cmd.exe NTFS hardlink (`<shim>.exe` -> `obuntu-win.exe`, 0 extra bytes,
+        //    immune to cmd.exe `%*` metacharacter injection!). Falls back cleanly to hardened `.cmd`
+        //    if `linux-bin` is on a different volume than `obuntu-win.exe`.
+        let exe_shim = bin_dir.join(format!("{shim}.exe"));
+        let cmd_shim = bin_dir.join(format!("{shim}.cmd"));
+        let _ = std::fs::remove_file(&exe_shim);
+        if std::fs::hard_link(&exe_path, &exe_shim).is_ok() {
+            let _ = std::fs::remove_file(&cmd_shim);
+            hardlinked += 1;
+        } else {
+            let body = format!(
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"{exe_str}\" linux cmd {target} %*\r\n"
+            );
+            std::fs::write(&cmd_shim, body)
+                .map_err(|e| format!("write {}: {e}", cmd_shim.display()))?;
+        }
         // 2. Extensionless POSIX wrapper (`<shim>`) so `obuntu` / bash / sh resolves commands directly!
         if !matches!(shim, "bash" | "sh") {
             let posix_path = bin_dir.join(shim);
@@ -567,7 +620,7 @@ pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
     // Ensure rootfs dpkg directory exists
     let _ = std::fs::create_dir_all(default_rootfs_dir().join("var/lib/dpkg"));
     println!(
-        "[linux] Installed {count} zero-WSL Obuntu command shims in {} (added to User PATH).",
+        "[linux] Installed {count} zero-WSL Obuntu command shims ({hardlinked} native NTFS hardlinks, 0 cmd.exe injection) in {} (added to User PATH).",
         bin_dir.display()
     );
     Ok(count)
@@ -576,6 +629,7 @@ pub fn install_linux_shims(dry_run: bool) -> Result<usize, String> {
 pub fn remove_linux_shims() -> Result<(), String> {
     let bin_dir = default_linux_bin_dir();
     for &(shim, _) in NATIVE_LINUX_SHIMS {
+        let _ = std::fs::remove_file(bin_dir.join(format!("{shim}.exe")));
         let _ = std::fs::remove_file(bin_dir.join(format!("{shim}.cmd")));
         let _ = std::fs::remove_file(bin_dir.join(shim));
     }
@@ -604,7 +658,10 @@ pub fn collect_linux_status() -> LinuxCompatStatus {
     let bin_dir = default_linux_bin_dir();
     let shims_installed = NATIVE_LINUX_SHIMS
         .iter()
-        .filter(|(s, _)| bin_dir.join(format!("{s}.cmd")).is_file())
+        .filter(|(s, _)| {
+            bin_dir.join(format!("{s}.exe")).is_file()
+                || bin_dir.join(format!("{s}.cmd")).is_file()
+        })
         .count();
     let rootfs = default_rootfs_dir();
     let installed_debs = load_dpkg_db(&rootfs).len();
@@ -1620,25 +1677,29 @@ pub fn linux_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), St
             let purge = args.iter().any(|a| a == "--purge-wsl");
             enable_obuntu_native(purge, dry_run)
         }
-        "disable" => disable_obuntu_native(),
+        "disable" | "undo" => {
+            let keep = args.iter().any(|a| a == "--keep-packages");
+            disable_obuntu_native(keep, dry_run)
+        }
         "shell" => run_obuntu_shell(&args[2..]),
         "status" => {
             let st = collect_linux_status();
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
             } else {
-                println!("=== Obuntu Native Layer (Zero-VM, Direct NTFS & Localhost) ===");
+                println!("=== Obuntu Native Layer (Zero-VM, Optional & Undoable Anytime) ===");
                 println!("  Enabled:           {} (VM-free: {})", st.enabled, st.vm_free);
                 println!("  Command Shims:     {}/{} installed ({})", st.shims_installed, NATIVE_LINUX_SHIMS.len(), default_linux_bin_dir().display());
                 println!("  Obuntu RootFS:     {} ({} packages in dpkg status)", st.rootfs_dir, st.installed_debs);
                 println!("  Native POSIX sh:   {}", st.posix_shell.as_deref().unwrap_or("not detected (run `obuntu-win apt install busybox`)"));
                 println!("  Zero-VM ELF Run:   {}", st.elf_runner.as_deref().unwrap_or("native PE bridge (drop blink.exe in Obuntu\\bin for raw x86_64 ELF)"));
                 println!("  WSL2 VM Feature:   {} (vmmemWSL running: {})", if st.wsl_feature_enabled { "enabled" } else { "disabled/removed" }, st.wsl_running);
+                println!("  Toggle anytime:    `obuntu-win linux enable` / `obuntu-win linux undo`");
             }
             Ok(())
         }
         "install-shims" => enable_obuntu_native(false, dry_run),
-        "remove-shims" => disable_obuntu_native(),
+        "remove-shims" => disable_obuntu_native(true, dry_run),
         "purge-wsl" => purge_wsl(dry_run),
         "exec" => {
             let target = args.get(2).ok_or("usage: obuntu-win linux exec <elf-path> [args...]")?;

@@ -263,3 +263,17 @@ pub fn default_state_root() -> PathBuf {
         PathBuf::from(".obuntu-win")
     }
 }
+
+/// Resolves the canonical Obuntu Windows binary directory:
+/// prefers Admin-owned `C:\Program Files\Obuntu\bin` when installed system-wide via
+/// Inno Setup / `winget` (read-only for non-admin users), falling back to portable
+/// `%LOCALAPPDATA%\Obuntu\bin`.
+pub fn default_bin_dir() -> PathBuf {
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        let sys_bin = PathBuf::from(pf).join("Obuntu").join("bin");
+        if sys_bin.join("obuntu-win.exe").is_file() {
+            return sys_bin;
+        }
+    }
+    default_state_root().join("bin")
+}

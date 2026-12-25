@@ -71,10 +71,10 @@ USAGE:
   obuntu-win firewall status|rules [--inbound|--outbound] [--allow-only] [--json]
   obuntu-win apps list [--bloat] [--json]
   obuntu-win harden [--dry-run]
-  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
-  obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (native zero-WSL Obuntu .deb engine)
+  obuntu-win apply [--profile workstation] [--shell replace|overlay] [--theme obuntu-obsidian] [--browser auto|zen|...] [--slim] [--compact-os] [--winsxs] [--no-hiberfil] [--cap-pagefile] [--with-linux | --without-linux] [--purge-wsl] [--keep-xbox] [--keep-onedrive] [--dry-run]
+  obuntu-win deb|dpkg -l|-I <file.deb>|-i <file.deb>|-r <pkg>   (optional native zero-WSL Obuntu .deb engine)
   obuntu-win apt update|search [q]|list|install <pkg|file.deb>|remove <pkg>
-  obuntu-win linux status|install-shims|remove-shims|purge-wsl|cmd <name> [--dry-run] [--json]
+  obuntu-win linux status|enable|undo|disable|install-shims|remove-shims|purge-wsl|cmd <name> [--keep-packages] [--dry-run] [--json]
   obuntu-win browser list|auto|pick|set <id>|purge-edge [--force] [--no-install] [--dry-run]
   obuntu-win doctor [--fix] [--json]
   obuntu-win open <path-or-url>
@@ -116,6 +116,27 @@ fn main() {
         );
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Direct argv[0] native NTFS hardlink shim dispatch (zero cmd.exe, zero `%*` injection!)
+    #[cfg(windows)]
+    if let Some(arg0) = std::env::args().next() {
+        let stem = std::path::Path::new(&arg0)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem != "obuntu-win" && !stem.is_empty() {
+            if let Some(&(_, target)) = obuntu_win_core::linux_compat::NATIVE_LINUX_SHIMS
+                .iter()
+                .find(|&&(s, _)| s.eq_ignore_ascii_case(&stem))
+            {
+                if let Err(e) = win_linux::run_native_linux_cmd(target, &args) {
+                    eprintln!("{stem}: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
+    }
     if args.is_empty() || has_flag(&args, "-h") || has_flag(&args, "--help") {
         print_help();
         return;
@@ -1309,6 +1330,7 @@ fn main() {
                     }
                 };
                 let with_linux = has_flag(&args, "--with-linux");
+                let without_linux = has_flag(&args, "--without-linux") || has_flag(&args, "--undo-linux");
                 let do_purge_wsl = has_flag(&args, "--purge-wsl");
                 let do_compact_os = has_flag(&args, "--compact-os");
                 let do_winsxs = has_flag(&args, "--winsxs");
@@ -1331,8 +1353,13 @@ fn main() {
                 let _ = win_ops::select_browser(&browser_choice, browser_choice != "auto", browser_choice != "keep-edge", dry_run);
                 if with_linux {
                     let _ = win_linux::enable_obuntu_native(do_purge_wsl, dry_run);
-                } else if do_purge_wsl {
-                    let _ = win_linux::purge_wsl(dry_run);
+                } else {
+                    if without_linux {
+                        let _ = win_linux::disable_obuntu_native(false, dry_run);
+                    }
+                    if do_purge_wsl {
+                        let _ = win_linux::purge_wsl(dry_run);
+                    }
                 }
                 let _ = win_ops::run_privacy_and_hardening(false, dry_run);
                 let _ = win_boot::run_boot_optimize(dry_run);
