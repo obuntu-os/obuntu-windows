@@ -213,6 +213,57 @@ fn spawn_gui_detached(exe: &std::path::Path, args: &[&str]) -> bool {
         .is_ok()
 }
 
+fn spawn_console_window(exe: &std::path::Path, args: &[&str]) -> bool {
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .is_ok()
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn shell_execute_open(exe: &str, params: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let file: Vec<u16> = std::ffi::OsStr::new(exe)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let param_w: Vec<u16> = std::ffi::OsStr::new(params)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let p_ptr = if params.is_empty() {
+        std::ptr::null()
+    } else {
+        param_w.as_ptr()
+    };
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            p_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
+}
+
 fn try_qs_ipc(target: &str, func: &str, args: &[&str]) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -377,6 +428,12 @@ fn rescue_and_focus_running_browser(target_exe: &str) -> bool {
             ShowWindow(hwnd, SW_RESTORE);
         }
         SetForegroundWindow(hwnd);
+        // Verify the window actually surfaced; if blocked by Windows UIPI (e.g. an older
+        // High-IL elevated browser window when shell/WM runs at LeastPrivilege Medium IL)
+        // or a hidden zombie HWND, return false so obuntu-launch spawns a fresh visible window.
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
     }
     let _ = win_ops::send_wm_ipc(&WmCommand::FocusWindow {
         hwnd: hwnd as usize as u64,
@@ -421,13 +478,43 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
                 let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--perf"]);
                 return Ok(());
             }
-            if !inner.is_empty() && inner[0] != "bash" && inner[0] != "sh" {
-                if spawn_gui_detached(std::path::Path::new("wt.exe"), &inner) {
+            let params = if !inner.is_empty() && inner[0] != "bash" && inner[0] != "sh" {
+                inner
+                    .iter()
+                    .map(|a| quote_win_arg(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            };
+            // Windows Terminal (`wt.exe`) is an MSIX App Execution Alias (`AppExecLink`) —
+            // `ShellExecuteW("open", ...)` reliably resolves the alias and spawns a visible
+            // `WindowsTerminal.exe` window (unlike `CreateProcess` with `DETACHED_PROCESS`).
+            let wt_local = std::env::var("LOCALAPPDATA")
+                .map(|l| {
+                    std::path::PathBuf::from(l)
+                        .join("Microsoft")
+                        .join("WindowsApps")
+                        .join("wt.exe")
+                })
+                .ok()
+                .filter(|p| p.exists());
+            if let Some(wt_path) = wt_local {
+                if shell_execute_open(&wt_path.to_string_lossy(), &params) {
                     return Ok(());
                 }
             }
-            if !spawn_gui_detached(std::path::Path::new("wt.exe"), &[]) {
-                let _ = spawn_gui_detached(std::path::Path::new("powershell.exe"), &["-NoLogo"]);
+            if shell_execute_open("wt.exe", &params) {
+                return Ok(());
+            }
+            // Fallback to native console shell with CREATE_NEW_CONSOLE (never DETACHED_PROCESS!).
+            let ps_args: Vec<&str> = if !inner.is_empty() && inner[0] != "bash" && inner[0] != "sh" {
+                inner.clone()
+            } else {
+                vec!["-NoLogo"]
+            };
+            if !spawn_console_window(std::path::Path::new("pwsh.exe"), &ps_args) {
+                let _ = spawn_console_window(std::path::Path::new("powershell.exe"), &ps_args);
             }
             Ok(())
         }
