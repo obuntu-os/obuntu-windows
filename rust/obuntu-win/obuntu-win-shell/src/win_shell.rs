@@ -2649,10 +2649,16 @@ pub fn run_supervisor() -> Result<(), String> {
     spawn_notify_pipe_server();
     seed_quickshell_runtime_files();
 
-    // Start the native Wallpaper surface (hyprpaper twin), plus REAL Obuntu Quickshell (all .qml files!)
-    // if quickshell.exe + %LOCALAPPDATA%\Obuntu\quickshell\shell.qml are installed; otherwise fall back to GDI bar/dock.
+    // Start the native Wallpaper surface (hyprpaper twin), plus REAL Obuntu Quickshell (all .qml files!).
+    // Prefer Admin-owned sibling `..\quickshell\shell.qml` (e.g. `C:\Program Files\Obuntu\quickshell\shell.qml`)
+    // when installed system-wide, falling back to `%LOCALAPPDATA%\Obuntu\quickshell\shell.qml`.
     let qs_exe = sibling_exe("quickshell.exe");
-    let qs_shell_qml = default_state_root().join("quickshell").join("shell.qml");
+    let sibling_qml = qs_exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join("quickshell").join("shell.qml"))
+        .filter(|p| p.is_file());
+    let qs_shell_qml = sibling_qml.unwrap_or_else(|| default_state_root().join("quickshell").join("shell.qml"));
     let use_real_quickshell = qs_exe.is_file() && qs_shell_qml.is_file();
 
     if use_real_quickshell {
@@ -2712,20 +2718,27 @@ pub fn run_supervisor() -> Result<(), String> {
             }
         };
 
+        let mut hotswap_requested = false;
         let exit_status = loop {
-            // Check for zero-drop shell binary hot-swap signal -> recycle wallpaper + real Quickshell (or GDI fallback) cleanly
-            if !hotswap_ev.is_null() && unsafe { WaitForSingleObject(hotswap_ev, 0) } == 0 {
+            // Check for zero-drop shell binary hot-swap signal -> recycle wallpaper + real Quickshell (or GDI fallback) cleanly.
+            // Note: `hotswap_ev` is auto-reset, so also honor `hotswap_requested` captured from the 1s wait below!
+            if hotswap_requested || (!hotswap_ev.is_null() && unsafe { WaitForSingleObject(hotswap_ev, 0) } == 0) {
+                hotswap_requested = false;
                 if let Some(mut wp) = wp_child.take() {
                     let _ = wp.kill();
+                    let _ = wp.wait();
                 }
                 if let Some(mut q) = qs_child.take() {
                     let _ = q.kill();
+                    let _ = q.wait();
                 }
                 if let Some(mut bar) = bar_child.take() {
                     let _ = bar.kill();
+                    let _ = bar.wait();
                 }
                 if let Some(mut dock) = dock_child.take() {
                     let _ = dock.kill();
+                    let _ = dock.wait();
                 }
                 let latest_shell = sibling_exe("obuntu-win-shell.exe");
                 wp_child = Command::new(&latest_shell).arg("--wallpaper").spawn().ok();
@@ -2794,7 +2807,9 @@ pub fn run_supervisor() -> Result<(), String> {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => {
                     if !hotswap_ev.is_null() {
-                        unsafe { WaitForSingleObject(hotswap_ev, 1000) };
+                        if unsafe { WaitForSingleObject(hotswap_ev, 1000) } == 0 {
+                            hotswap_requested = true;
+                        }
                     } else {
                         std::thread::sleep(Duration::from_millis(1000));
                     }
