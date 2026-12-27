@@ -3327,6 +3327,108 @@ pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
     Ok(theme)
 }
 
+/// OS volume BitLocker state at last boot, readable without elevation.
+fn bitlocker_os_volume_protected() -> Option<bool> {
+    reg_query_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\BitlockerStatus",
+        "BootStatus",
+    )
+    .map(|v| v == 1)
+}
+
+/// Asks Windows Security Center whether a provider is healthy (covers third-party AV/firewall).
+/// `None` when the service gives no answer.
+fn wsc_provider_good(provider: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    type HealthFn = unsafe extern "system" fn(u32, *mut i32) -> i32;
+    unsafe {
+        let lib = LoadLibraryExW(
+            to_wide("wscapi.dll").as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if lib.is_null() {
+            return None;
+        }
+        let out = GetProcAddress(lib, c"WscGetSecurityProviderHealth".as_ptr() as *const u8)
+            .and_then(|f| {
+                let f: HealthFn = std::mem::transmute(f);
+                let mut health = -1i32;
+                // S_OK only: S_FALSE means the Security Center service is not running
+                (f(provider, &mut health) == 0).then_some(health == 0)
+            });
+        FreeLibrary(lib);
+        out
+    }
+}
+
+fn live_protection_checks() -> Vec<AuditCheck> {
+    const WSC_FIREWALL: u32 = 0x1;
+    const WSC_ANTIVIRUS: u32 = 0x4;
+    let check = |id: &str, state: Option<bool>, off: &str, on_msg: &str, off_msg: &str| AuditCheck {
+        id: id.into(),
+        status: match state {
+            Some(true) => "PASS",
+            Some(false) => off,
+            None => "WARN",
+        }
+        .into(),
+        detail: match state {
+            Some(true) => on_msg.into(),
+            Some(false) => off_msg.into(),
+            None => "Could not be read".into(),
+        },
+    };
+    vec![
+        check(
+            "antivirus_active",
+            wsc_provider_good(WSC_ANTIVIRUS),
+            "FAIL",
+            "Antivirus is on and up to date",
+            "Windows Security reports antivirus off, snoozed or out of date",
+        ),
+        check(
+            "firewall_active",
+            wsc_provider_good(WSC_FIREWALL),
+            "FAIL",
+            "Firewall is on",
+            "Windows Security reports the firewall off",
+        ),
+        check(
+            "defender_tamper_protection",
+            reg_query_dword(
+                r"HKLM\SOFTWARE\Microsoft\Windows Defender\Features",
+                "TamperProtection",
+            )
+            .map(|v| v & 1 == 1),
+            "WARN",
+            "Tamper Protection is on",
+            "Tamper Protection is off (Windows Security > Virus & threat protection settings)",
+        ),
+        check(
+            "secure_boot",
+            reg_query_dword(
+                r"HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+                "UEFISecureBootEnabled",
+            )
+            .map(|v| v == 1),
+            "WARN",
+            "Secure Boot is on",
+            "Secure Boot is off (UEFI firmware setting)",
+        ),
+        check(
+            "bitlocker_os_volume",
+            bitlocker_os_volume_protected(),
+            "WARN",
+            "The Windows drive is encrypted and protected",
+            "The Windows drive is not protected by BitLocker / device encryption",
+        ),
+    ]
+}
+
 pub fn run_audit() -> Vec<AuditCheck> {
     let mut checks = Vec::new();
 
@@ -3408,6 +3510,10 @@ pub fn run_audit() -> Vec<AuditCheck> {
             detail: format!("EnableLUA={uac:?}"),
         }
     });
+
+    // Live protection state, not just "the service isn't disabled". These are the machine owner's
+    // settings: Obuntu reports them and never changes them.
+    checks.extend(live_protection_checks());
 
     // 5. Telemetry minimised
     let tel = reg_query_dword(
@@ -3542,7 +3648,7 @@ pub fn collect_security_summary() -> obuntu_win_core::subsystems::SecurityCenter
         recall_disabled: recall_off,
         explorer_free: !fp.explorer_running,
         secure_boot_enabled: secure_boot,
-        bitlocker_protected: None,
+        bitlocker_protected: bitlocker_os_volume_protected(),
     };
     summary.compute_overall_status();
     summary
