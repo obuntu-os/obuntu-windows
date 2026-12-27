@@ -41,7 +41,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+    FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -82,7 +83,8 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetSystemTimes, OpenProcess,
-    SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
+    SetProcessWorkingSetSize, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
 };
 use windows_sys::Win32::UI::HiDpi::{
@@ -445,12 +447,15 @@ fn spawn_keep_awake_watcher() {
                 paths.write_active_label(None);
             }
 
+            // Windows' shortest idle-sleep timeout is 1 minute, so a new app only has to be noticed
+            // well inside that. `obuntu-awake` changes wake this thread at once through the event.
+            let wait_ms = if status.active { 30_000 } else { 10_000 };
             if !sync_ev.is_null() {
                 unsafe {
-                    let _ = WaitForSingleObject(sync_ev, 3000);
+                    let _ = WaitForSingleObject(sync_ev, wait_ms);
                 }
             } else {
-                std::thread::sleep(Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(wait_ms as u64));
             }
         }
     });
@@ -2901,11 +2906,11 @@ pub fn run_supervisor() -> Result<(), String> {
                 }
             }
             // Keep Wallpaper + Real Quickshell (or GDI fallback) alive without tight crash-loops!
-            if let Some(ref mut w) = wp_child {
-                if matches!(w.try_wait(), Ok(Some(_))) {
-                    wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
-                }
-            } else {
+            let wp_gone = match wp_child {
+                Some(ref mut w) => matches!(w.try_wait(), Ok(Some(_))),
+                None => true,
+            };
+            if wp_gone {
                 wp_child = Command::new(&shell_exe).arg("--wallpaper").spawn().ok();
             }
             if use_real_quickshell {
@@ -2948,11 +2953,36 @@ pub fn run_supervisor() -> Result<(), String> {
             match wm_child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => {
+                    // Sleep in the kernel until the WM or a shell child exits, or a hot-swap is
+                    // requested: zero wakeups while everything is healthy.
+                    use std::os::windows::io::AsRawHandle;
+                    let shell_children = [&wp_child, &qs_child, &bar_child, &dock_child];
+                    let mut handles: Vec<HANDLE> = vec![wm_child.as_raw_handle() as HANDLE];
                     if !hotswap_ev.is_null() {
-                        if unsafe { WaitForSingleObject(hotswap_ev, 1000) } == 0 {
+                        handles.push(hotswap_ev);
+                    }
+                    let first_child = handles.len();
+                    handles.extend(
+                        shell_children
+                            .iter()
+                            .filter_map(|c| c.as_ref())
+                            .map(|c| c.as_raw_handle() as HANDLE),
+                    );
+                    let expected = if use_real_quickshell { 2 } else { 3 };
+                    // A child that failed to spawn has no handle to wait on: retry it on a timer.
+                    let timeout = if handles.len() - first_child < expected { 2000 } else { INFINITE };
+                    let r = unsafe {
+                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout)
+                    };
+                    let idx = r.wrapping_sub(WAIT_OBJECT_0) as usize;
+                    if idx < handles.len() {
+                        if idx >= first_child {
+                            // Pace restarts of a child that keeps exiting (still reacts to hot-swap)
+                            std::thread::sleep(Duration::from_millis(1000));
+                        } else if handles[idx] == hotswap_ev {
                             hotswap_requested = true;
                         }
-                    } else {
+                    } else if r != WAIT_TIMEOUT {
                         std::thread::sleep(Duration::from_millis(1000));
                     }
                 }

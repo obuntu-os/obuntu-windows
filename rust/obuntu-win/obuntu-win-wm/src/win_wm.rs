@@ -64,8 +64,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, SetPriorityClass, SetProcessWorkingSetSize, SetThreadPriority,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
+    OpenProcess, QueryFullProcessImageNameW, SetEvent, SetPriorityClass, SetProcessWorkingSetSize, SetThreadPriority,
     HIGH_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -87,13 +87,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WindowFromPoint, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CYSCREEN, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    SW_SHOW, EVENT_OBJECT_NAMECHANGE, KillTimer, SetTimer, WM_TIMER, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const DWMWA_CAPTION_COLOR_VAL: u32 = 35;
@@ -107,6 +107,7 @@ const WM_OBUNTU_KEYMAP_ACTION: u32 = WM_APP + 13;
 const WM_OBUNTU_SUPER_DRAG_START: u32 = WM_APP + 14;
 const WM_OBUNTU_MOUSE_HOOK_ENABLE: u32 = WM_APP + 15;
 const WM_OBUNTU_MOUSE_HOOK_DISABLE: u32 = WM_APP + 16;
+const WM_OBUNTU_MONITORS: u32 = WM_APP + 17;
 
 /// Unique extra-info marker so our own Start-menu-suppression dummy key never recurses.
 const OBUNTU_INJECTED_EXTRA: usize = 0x4F42_554E;
@@ -143,6 +144,87 @@ static ACTIVE_SNAP_ZONE: OnceLock<Mutex<Option<(String, Rect)>>> = OnceLock::new
 static SNAP_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 /// Coalesces bursts of WinEvents into a single `WM_OBUNTU_REAPPLY` message (0 wasted DWM passes).
 static REAPPLY_PENDING: AtomicBool = AtomicBool::new(false);
+static MONITORS_PENDING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Handle of [`WM_STATE_EVENT_NAME`] (0 until created; the WM then reports `push: false`).
+static STATE_EVENT: AtomicU64 = AtomicU64::new(0);
+/// `EVENT_OBJECT_NAMECHANGE` hook scoped to the focused window's thread (UI thread only).
+static TITLE_HOOK: AtomicU64 = AtomicU64::new(0);
+static TITLE_HOOK_TID: AtomicU32 = AtomicU32::new(0);
+/// Set when a title changed and the rate-limiting timer is armed.
+static TITLE_PENDING: AtomicBool = AtomicBool::new(false);
+static TITLE_HWND: AtomicU64 = AtomicU64::new(0);
+static MSG_HWND: AtomicU64 = AtomicU64::new(0);
+const TIMER_TITLE_NOTIFY: usize = 0x71;
+/// Apps animate their titles (spinners, progress %): wake the shell at most this often for them.
+const TITLE_NOTIFY_MS: u32 = 500;
+
+fn signal_state_changed() {
+    let h = STATE_EVENT.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe { SetEvent(h as usize as HANDLE) };
+    }
+}
+
+unsafe extern "system" fn title_event_cb(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if id_object != 0 || id_child != 0 || hwnd_to_id(hwnd) != TITLE_HWND.load(Ordering::Relaxed) {
+        return;
+    }
+    if !TITLE_PENDING.swap(true, Ordering::AcqRel) {
+        let mh = id_to_hwnd(MSG_HWND.load(Ordering::Acquire));
+        if SetTimer(mh, TIMER_TITLE_NOTIFY, TITLE_NOTIFY_MS, None) == 0 {
+            TITLE_PENDING.store(false, Ordering::Release);
+            signal_state_changed();
+        }
+    }
+}
+
+/// Follows the focused window with a title hook limited to its own thread. A system-wide
+/// NAMECHANGE hook would wake the WM for every control in every app.
+fn track_focused_title(focused: Option<u64>) {
+    let id = focused.unwrap_or(0);
+    TITLE_HWND.store(id, Ordering::Relaxed);
+    let mut pid = 0u32;
+    let tid = if id != 0 {
+        unsafe { GetWindowThreadProcessId(id_to_hwnd(id), &mut pid) }
+    } else {
+        0
+    };
+    if tid == TITLE_HOOK_TID.load(Ordering::Relaxed) {
+        return;
+    }
+    let old = TITLE_HOOK.swap(0, Ordering::AcqRel);
+    if old != 0 {
+        unsafe { UnhookWinEvent(old as usize as HWINEVENTHOOK) };
+    }
+    TITLE_HOOK_TID.store(0, Ordering::Relaxed);
+    if tid != 0 {
+        let h = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                std::ptr::null_mut(),
+                Some(title_event_cb),
+                pid,
+                tid,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if !h.is_null() {
+            TITLE_HOOK.store(h as usize as u64, Ordering::Release);
+            TITLE_HOOK_TID.store(tid, Ordering::Relaxed);
+        }
+    }
+}
 
 fn notify_snap_drag(hwnd_id: u64) {
     ACTIVE_DRAG_HWND.store(hwnd_id, Ordering::Release);
@@ -1241,7 +1323,10 @@ fn apply_layout() {
         let Ok(mut rt) = lock.lock() else { return };
         build_layout_plan_locked(&mut rt)
     };
+    let focused = plan.focused;
     execute_layout_plan(plan);
+    track_focused_title(focused);
+    signal_state_changed();
 }
 
 fn uncloak_all() {
@@ -1353,6 +1438,7 @@ fn snapshot_locked(rt: &mut WmRuntime) -> WmStateSnapshot {
         theme_id: rt.theme.id.clone(),
         workspaces,
         windows,
+        push: STATE_EVENT.load(Ordering::Acquire) != 0,
     }
 }
 
@@ -1755,7 +1841,10 @@ unsafe extern "system" fn win_event_cb(
         }
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
             if event == EVENT_OBJECT_DESTROY {
+                let before = rt.minimized_ids.len();
                 rt.minimized_ids.retain(|&x| x != id);
+                // Closed while minimized: the Dock must drop its icon too
+                changed = rt.minimized_ids.len() != before;
                 rt.borderless_ids.remove(&id);
                 rt.meta_cache.remove(&id);
             }
@@ -3266,6 +3355,8 @@ fn drain_pending_ipc_cmds() {
     }
     if need_apply {
         apply_layout();
+    } else {
+        signal_state_changed();
     }
     if let Some(f) = focus_after {
         unsafe { SetForegroundWindow(id_to_hwnd(f)) };
@@ -3338,22 +3429,46 @@ fn register_hotkeys(hwnd: HWND) {
     }
 }
 
+/// Re-tiles only when a monitor or work area really moved: WM_SETTINGCHANGE is broadcast for many
+/// unrelated settings.
+fn handle_monitors_changed(display_changed: bool) {
+    let Some(lock) = STATE.get() else { return };
+    let moved = {
+        let Ok(mut rt) = lock.lock() else { return };
+        let before = rt.cached_monitors.clone();
+        rt.refresh_monitors();
+        rt.cached_monitors != before
+    };
+    if display_changed || moved {
+        invalidate_apply_cache();
+        apply_layout();
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_HOTKEY {
         handle_hotkey(wparam as i32);
         return 0;
     }
+    if msg == WM_TIMER && wparam == TIMER_TITLE_NOTIFY {
+        KillTimer(hwnd, TIMER_TITLE_NOTIFY);
+        TITLE_PENDING.store(false, Ordering::Release);
+        signal_state_changed();
+        return 0;
+    }
     if msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE {
-        if let Some(lock) = STATE.get() {
-            if let Ok(mut rt) = lock.lock() {
-                rt.refresh_monitors();
-                let tid = rt.ui_thread_id;
-                drop(rt);
-                invalidate_apply_cache();
-                post_coalesced_reapply(tid);
-            }
+        // Broadcasts can be delivered while this thread waits inside a cross-process call with
+        // STATE locked, so never lock here: hand over to the message loop.
+        if msg == WM_DISPLAYCHANGE {
+            DISPLAY_CHANGED.store(true, Ordering::Release);
+        }
+        if !MONITORS_PENDING.swap(true, Ordering::AcqRel) {
+            PostThreadMessageW(GetCurrentThreadId(), WM_OBUNTU_MONITORS, 0, 0);
         }
         return 0;
+    }
+    if msg == WM_CLOSE {
+        return 0; // hotkeys live on this window; the WM exits only through WmCommand::Exit
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -3404,17 +3519,19 @@ pub fn run() -> Result<(), String> {
     };
     unsafe { RegisterClassW(&wc) };
 
+    // A never-shown top-level window, not HWND_MESSAGE: message-only windows do not receive the
+    // WM_DISPLAYCHANGE / WM_SETTINGCHANGE broadcasts that keep `cached_monitors` correct.
     let msg_hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
             class_name.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null(),
@@ -3422,6 +3539,13 @@ pub fn run() -> Result<(), String> {
     };
     if msg_hwnd.is_null() {
         return Err("CreateWindowExW for WM message window failed".into());
+    }
+
+    MSG_HWND.store(hwnd_to_id(msg_hwnd), Ordering::Release);
+    let state_ev_w = to_wide(obuntu_win_core::ipc::WM_STATE_EVENT_NAME);
+    let state_ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, state_ev_w.as_ptr()) };
+    if !state_ev.is_null() {
+        STATE_EVENT.store(state_ev as usize as u64, Ordering::Release);
     }
 
     register_hotkeys(msg_hwnd);
@@ -3582,6 +3706,11 @@ pub fn run() -> Result<(), String> {
         if msg.message == WM_OBUNTU_REAPPLY {
             REAPPLY_PENDING.store(false, Ordering::Release);
             apply_layout();
+            continue;
+        }
+        if msg.message == WM_OBUNTU_MONITORS {
+            MONITORS_PENDING.store(false, Ordering::Release);
+            handle_monitors_changed(DISPLAY_CHANGED.swap(false, Ordering::AcqRel));
             continue;
         }
         if msg.message == WM_OBUNTU_IPC_WAKE {

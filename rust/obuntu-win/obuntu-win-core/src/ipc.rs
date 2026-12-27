@@ -53,7 +53,15 @@ pub struct WmStateSnapshot {
     pub workspaces: Vec<WorkspaceInfo>,
     #[serde(default)]
     pub windows: Vec<WindowInfo>,
+    /// `true` when this WM signals [`WM_STATE_EVENT_NAME`] on every change, so clients can wait on
+    /// the event instead of polling `get_state`.
+    #[serde(default)]
+    pub push: bool,
 }
+
+/// Auto-reset event the WM signals whenever `get_state` would return something new. It carries no
+/// data: a waiter only learns that it should ask again over the (ACL-protected) pipe.
+pub const WM_STATE_EVENT_NAME: &str = "Local\\ObuntuWmStateChanged";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

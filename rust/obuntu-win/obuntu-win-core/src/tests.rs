@@ -152,6 +152,7 @@ fn ipc_and_footprint_and_launcher_work() {
                 window_count: 2,
             }],
             windows: Vec::new(),
+            push: true,
         }),
     };
     let wire2 = encode_line(&resp).unwrap();

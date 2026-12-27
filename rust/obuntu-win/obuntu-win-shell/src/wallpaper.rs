@@ -3,7 +3,8 @@
 //! - Covers the full virtual desktop strictly at `HWND_BOTTOM` (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`)
 //! - Zero desktop icons, zero click stealing, <4 MB RAM, 0% CPU idle
 //! - Renders the active theme's official Obuntu `wallpaper.jpg` (cover-fit cropped via `gdiplus.dll`)
-//! - Hot-reloads automatically whenever `obuntu-win theme set <id>` updates `current/shell.json`
+//! - Holds no decoded bitmap at rest: DWM keeps the painted surface, a rare repaint decodes again
+//! - Hot-reloads automatically (directory change notification, no polling) whenever `obuntu-win theme set <id>` updates `current/shell.json`
 
 use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
 use std::ffi::OsStr;
@@ -12,19 +13,22 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_OBJECT_0, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, HBITMAP,
     HDC, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, WriteFile, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+    CreateFileW, FindCloseChangeNotification, FindFirstChangeNotificationW,
+    FindNextChangeNotification, WriteFile, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, GetWindow,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, GetWindow,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
     ShowWindow, TranslateMessage, GW_HWNDNEXT, HWND_BOTTOM, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -35,6 +39,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const TIMER_WALLPAPER_CHECK: usize = 81;
+const TIMER_WALLPAPER_DEBOUNCE: usize = 82;
+const TIMER_WALLPAPER_DROP: usize = 83;
+/// Safety net only: theme changes arrive through directory notifications.
+const WALLPAPER_CHECK_MS: u32 = 60_000;
 const MA_NOACTIVATE: isize = 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -170,6 +178,7 @@ unsafe fn render_wallpaper_bitmap(path: &Path, vw: i32, vh: i32) -> HBITMAP {
         dispose_img(img);
     }
     shutdown(token);
+    FreeLibrary(gdiplus);
     out_bmp
 }
 
@@ -203,7 +212,22 @@ unsafe extern "system" fn wp_wnd_proc(
         }
         WM_ERASEBKGND => 1,
         WM_TIMER => {
-            if wparam == TIMER_WALLPAPER_CHECK {
+            if wparam == TIMER_WALLPAPER_DROP {
+                KillTimer(hwnd, TIMER_WALLPAPER_DROP);
+                if let Some(lock) = WP.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        if st.cached_bmp != 0 {
+                            DeleteObject(st.cached_bmp as _);
+                            st.cached_bmp = 0;
+                        }
+                    }
+                }
+                return 0;
+            }
+            if wparam == TIMER_WALLPAPER_DEBOUNCE {
+                KillTimer(hwnd, TIMER_WALLPAPER_DEBOUNCE);
+            }
+            if wparam == TIMER_WALLPAPER_CHECK || wparam == TIMER_WALLPAPER_DEBOUNCE {
                 let cur_dir = default_state_root().join("current");
                 let cur = load_active_theme(Some(&cur_dir));
                 let mut changed = false;
@@ -238,7 +262,10 @@ unsafe extern "system" fn wp_wnd_proc(
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if let Some(lock) = WP.get() {
-                if let Ok(st) = lock.lock() {
+                if let Ok(mut st) = lock.lock() {
+                    if st.cached_bmp == 0 {
+                        reload_cached_wallpaper(&mut st);
+                    }
                     if st.cached_bmp != 0 {
                         let mem = CreateCompatibleDC(hdc);
                         let old = SelectObject(mem, st.cached_bmp as _);
@@ -254,6 +281,8 @@ unsafe extern "system" fn wp_wnd_proc(
                 }
             }
             EndPaint(hwnd, &ps);
+            // Free the full-screen bitmap once repaints have settled
+            SetTimer(hwnd, TIMER_WALLPAPER_DROP, 10_000, None);
             0
         }
         WM_SETCURSOR => {
@@ -396,7 +425,7 @@ pub fn run_wallpaper() -> Result<(), String> {
             SWP_NOACTIVATE,
         );
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd, TIMER_WALLPAPER_CHECK, 5000, None);
+        SetTimer(hwnd, TIMER_WALLPAPER_CHECK, WALLPAPER_CHECK_MS, None);
         // Trim initial wallpaper decode scratch pages so idle WS stays lean
         let _ = windows_sys::Win32::System::Threading::SetProcessWorkingSetSize(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
@@ -405,9 +434,40 @@ pub fn run_wallpaper() -> Result<(), String> {
         );
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let mut watches: Vec<HANDLE> = Vec::new();
+        for dir in [cur_dir, obuntu_win_core::obuntu_config::obuntu_current_dir()] {
+            let h = FindFirstChangeNotificationW(
+                to_wide(&dir.display().to_string()).as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            );
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                watches.push(h);
+            }
+        }
+        'run: loop {
+            let r = MsgWaitForMultipleObjectsEx(
+                watches.len() as u32,
+                watches.as_ptr(),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            let idx = r.wrapping_sub(WAIT_OBJECT_0) as usize;
+            if idx < watches.len() {
+                SetTimer(hwnd, TIMER_WALLPAPER_DEBOUNCE, 150, None);
+                if FindNextChangeNotification(watches[idx]) == 0 {
+                    // Directory went away: the periodic check still covers it
+                    FindCloseChangeNotification(watches.remove(idx));
+                }
+            }
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    break 'run;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
     Ok(())
