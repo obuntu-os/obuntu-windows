@@ -3327,13 +3327,66 @@ pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
     Ok(theme)
 }
 
-/// OS volume BitLocker state at last boot, readable without elevation.
+/// Live BitLocker state of the Windows drive from the shell property
+/// `System.Volume.BitLockerProtection` (no elevation needed):
+/// 1 on, 2 off, 3 encrypting, 4 decrypting, 5 suspended, 6 locked, 7 unknown, 8 waiting activation.
+/// `Control\\BitlockerStatus\\BootStatus` is not used: it is a boot-time snapshot, so it keeps
+/// saying "protected" after BitLocker is suspended or turned off.
+fn bitlocker_os_volume_state() -> Option<i32> {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName;
+    const IID_ISHELLITEM2: GUID = GUID::from_u128(0x7e9fb0d3_919f_4307_ab2e_9b1860310c93);
+    type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+    type GetInt32Fn =
+        unsafe extern "system" fn(*mut core::ffi::c_void, *const PROPERTYKEY, *mut i32) -> i32;
+    // IUnknown (3) + IShellItem (5) + IShellItem2::GetInt32 is its 8th method
+    const VTBL_RELEASE: usize = 2;
+    const VTBL_GET_INT32: usize = 15;
+
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let root = to_wide(&format!("{drive}\\"));
+    let name = to_wide("System.Volume.BitLockerProtection");
+    unsafe {
+        let init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut key: PROPERTYKEY = std::mem::zeroed();
+        let mut item: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut state = None;
+        if PSGetPropertyKeyFromName(name.as_ptr(), &mut key) >= 0
+            && SHCreateItemFromParsingName(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                &IID_ISHELLITEM2,
+                &mut item,
+            ) >= 0
+            && !item.is_null()
+        {
+            let vtbl = *(item as *const *const usize);
+            let get_int32: GetInt32Fn = std::mem::transmute(*vtbl.add(VTBL_GET_INT32));
+            let release: ReleaseFn = std::mem::transmute(*vtbl.add(VTBL_RELEASE));
+            let mut v = 0i32;
+            if get_int32(item, &key, &mut v) >= 0 {
+                state = Some(v);
+            }
+            release(item);
+        }
+        if init >= 0 {
+            CoUninitialize();
+        }
+        state
+    }
+}
+
+/// Only "on" counts as protected: suspended and half-finished encryption do not.
 fn bitlocker_os_volume_protected() -> Option<bool> {
-    reg_query_dword(
-        r"HKLM\SYSTEM\CurrentControlSet\Control\BitlockerStatus",
-        "BootStatus",
-    )
-    .map(|v| v == 1)
+    match bitlocker_os_volume_state()? {
+        1 => Some(true),
+        2..=5 | 8 => Some(false),
+        _ => None,
+    }
 }
 
 /// Asks Windows Security Center whether a provider is healthy (covers third-party AV/firewall).
@@ -3424,7 +3477,7 @@ fn live_protection_checks() -> Vec<AuditCheck> {
             bitlocker_os_volume_protected(),
             "WARN",
             "The Windows drive is encrypted and protected",
-            "The Windows drive is not protected by BitLocker / device encryption",
+            "The Windows drive is not protected by BitLocker / device encryption (off, suspended or unfinished)",
         ),
     ]
 }

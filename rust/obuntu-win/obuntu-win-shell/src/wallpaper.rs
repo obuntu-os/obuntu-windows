@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_OBJECT_0, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, HBITMAP,
@@ -26,7 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, INFINITE};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, GetWindow,
     MsgWaitForMultipleObjectsEx, PeekMessageW, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowPos,
@@ -41,6 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const TIMER_WALLPAPER_CHECK: usize = 81;
 const TIMER_WALLPAPER_DEBOUNCE: usize = 82;
 const TIMER_WALLPAPER_DROP: usize = 83;
+const TIMER_WALLPAPER_ZORDER: usize = 84;
+static WP_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// Safety net only: theme changes arrive through directory notifications.
 const WALLPAPER_CHECK_MS: u32 = 60_000;
 const MA_NOACTIVATE: isize = 3;
@@ -193,6 +197,37 @@ fn reload_cached_wallpaper(st: &mut WallpaperState) {
     }
 }
 
+/// Something else can be sent to the bottom of the stack (Alt+Esc) and end up behind the wallpaper.
+/// That always changes the foreground window, so re-check shortly after each such change.
+unsafe extern "system" fn foreground_cb(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let hwnd = WP_HWND.load(std::sync::atomic::Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        SetTimer(hwnd, TIMER_WALLPAPER_ZORDER, 200, None);
+    }
+}
+
+unsafe fn keep_at_bottom(hwnd: HWND) {
+    if !GetWindow(hwnd, GW_HWNDNEXT).is_null() {
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 unsafe extern "system" fn wp_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -224,6 +259,11 @@ unsafe extern "system" fn wp_wnd_proc(
                 }
                 return 0;
             }
+            if wparam == TIMER_WALLPAPER_ZORDER {
+                KillTimer(hwnd, TIMER_WALLPAPER_ZORDER);
+                keep_at_bottom(hwnd);
+                return 0;
+            }
             if wparam == TIMER_WALLPAPER_DEBOUNCE {
                 KillTimer(hwnd, TIMER_WALLPAPER_DEBOUNCE);
             }
@@ -244,17 +284,7 @@ unsafe extern "system" fn wp_wnd_proc(
                 if changed {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                if !GetWindow(hwnd, GW_HWNDNEXT).is_null() {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
+                keep_at_bottom(hwnd);
             }
             0
         }
@@ -434,6 +464,17 @@ pub fn run_wallpaper() -> Result<(), String> {
         );
 
         let mut msg: MSG = std::mem::zeroed();
+        WP_HWND.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(foreground_cb),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+
         let mut watches: Vec<HANDLE> = Vec::new();
         for dir in [cur_dir, obuntu_win_core::obuntu_config::obuntu_current_dir()] {
             let h = FindFirstChangeNotificationW(
@@ -453,6 +494,11 @@ pub fn run_wallpaper() -> Result<(), String> {
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             );
+            if r == WAIT_FAILED {
+                // Never spin on a bad handle: the periodic check still covers theme changes
+                watches.clear();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
             let idx = r.wrapping_sub(WAIT_OBJECT_0) as usize;
             if idx < watches.len() {
                 SetTimer(hwnd, TIMER_WALLPAPER_DEBOUNCE, 150, None);
