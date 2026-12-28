@@ -3321,6 +3321,25 @@ pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
         1,
     );
 
+    // Broadcast ImmersiveColorSet so open native Windows apps (Settings, Notepad, Windows
+    // Terminal, File dialogs, Edge) live-switch Dark/Light mode & Accent Color immediately.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        let immersive = to_wide("ImmersiveColorSet");
+        let mut _res: usize = 0;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            immersive.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            500,
+            &mut _res,
+        );
+    }
+
     // Notify live WM if running
     let _ = send_wm_ipc(&WmCommand::ReloadTheme {
         theme_id: theme.id.clone(),
