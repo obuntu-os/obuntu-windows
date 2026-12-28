@@ -539,6 +539,23 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
                     return Ok(());
                 }
             }
+            // Clean Windows 11 PCs without a third-party browser installed yet: launch Edge directly
+            // so the Dock Browser button always works out of the box even without explorer.exe.
+            for edge_path in [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ] {
+                let ep = std::path::Path::new(edge_path);
+                if ep.is_file() {
+                    if !private && rescue_and_focus_running_browser(edge_path) {
+                        return Ok(());
+                    }
+                    let flag: &[&str] = if private { &["--inprivate"] } else { &[] };
+                    if spawn_gui_detached(ep, flag) {
+                        return Ok(());
+                    }
+                }
+            }
             win_ops::smart_open("https://")
         }
         "files" | "flea" => {

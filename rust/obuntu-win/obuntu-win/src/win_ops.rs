@@ -3043,6 +3043,7 @@ pub fn install_obuntu_wallpapers_and_fonts(
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let repo_wp_candidates = [
+        cur_dir.join(r"..\wallpapers"),
         cur_dir.join(r"..\..\windows\themes\wallpapers"),
         cur_dir.join(r"..\windows\themes\wallpapers"),
         PathBuf::from(r"windows\themes\wallpapers"),
@@ -3180,6 +3181,7 @@ pub fn install_obuntu_wallpapers_and_fonts(
             .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\Fonts"));
         let _ = std::fs::create_dir_all(&user_fonts);
         let repo_fonts_candidates = [
+            cur_dir.join(r"..\fonts"),
             cur_dir.join(r"..\..\windows\fonts"),
             cur_dir.join(r"..\windows\fonts"),
             PathBuf::from(r"windows\fonts"),

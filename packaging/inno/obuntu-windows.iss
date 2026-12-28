@@ -55,9 +55,12 @@ Source: "..\..\dist\windows\obuntu-win-files.exe"; DestDir: "{app}\bin"; Flags: 
 Source: "..\..\dist\bundle\*"; DestDir: "{app}\bin"; Excludes: "vc_redist.x64.exe"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 ; Quickshell, Qt and Flea need the Visual C++ runtime, which a clean Windows does not have
 Source: "..\..\dist\bundle\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist
-; Canonical unmodified Obuntu QML files & menu
+; Canonical unmodified Obuntu QML files, menu, wallpapers & Nerd Font
 Source: "..\..\upstream\quickshell\*"; DestDir: "{app}\quickshell"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\upstream\menu\*"; DestDir: "{app}\share\menu"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\windows\themes\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\..\windows\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\..\windows\fonts\SymbolsNerdFontMono-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Symbols Nerd Font Mono"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\Obuntu Setup"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"

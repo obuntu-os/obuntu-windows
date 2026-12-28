@@ -449,8 +449,7 @@ pub fn disable_oem_telemetry_tasks_native() -> usize {
             || low.starts_with(r"\hp\hp telemetry")
             || low.starts_with(r"\hp\hp app helper")
             || low.starts_with(r"\hp\hp system info")
-            || low.starts_with(r"\intel\intel telemetry")
-            || low.contains("microsoftedgeupdate");
+            || low.starts_with(r"\intel\intel telemetry");
         if is_oem_telemetry {
             let ok = Command::new("schtasks.exe")
                 .args(["/Change", "/TN", task, "/Disable"])

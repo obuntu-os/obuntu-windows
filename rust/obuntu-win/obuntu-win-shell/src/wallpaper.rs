@@ -78,6 +78,7 @@ fn find_wallpaper_path(theme_id: &str) -> Option<PathBuf> {
     let cur_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    let installed_wp = cur_dir.as_ref().map(|d| d.join(r"..\wallpapers"));
     let repo_wp = cur_dir
         .as_ref()
         .map(|d| d.join(r"..\..\windows\themes\wallpapers"));
@@ -87,7 +88,10 @@ fn find_wallpaper_path(theme_id: &str) -> Option<PathBuf> {
         format!("{theme_id}.png"),
         "obuntu-obsidian.jpg".to_string(),
     ];
-    for dir in [Some(state_wp), Some(prog_wp), repo_wp].into_iter().flatten() {
+    for dir in [Some(state_wp), installed_wp, Some(prog_wp), repo_wp]
+        .into_iter()
+        .flatten()
+    {
         for n in &names {
             let p = dir.join(n);
             if p.is_file() {
