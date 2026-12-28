@@ -52,7 +52,9 @@ Source: "..\..\dist\windows\obuntu-win-shell.exe"; DestDir: "{app}\bin"; Flags: 
 Source: "..\..\dist\windows\obuntu-win-wm.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\windows\obuntu-win-files.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; Optional bundled real Quickshell Qt6/QML + real GPUI Flea (staged under dist\bundle\ when present)
-Source: "..\..\dist\bundle\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\..\dist\bundle\*"; DestDir: "{app}\bin"; Excludes: "vc_redist.x64.exe"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; Quickshell, Qt and Flea need the Visual C++ runtime, which a clean Windows does not have
+Source: "..\..\dist\bundle\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall skipifsourcedoesntexist
 ; Canonical unmodified Obuntu QML files & menu
 Source: "..\..\upstream\quickshell\*"; DestDir: "{app}\quickshell"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\upstream\menu\*"; DestDir: "{app}\share\menu"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,6 +65,7 @@ Name: "{autoprograms}\{#MyAppName}\Obuntu Doctor"; Filename: "{app}\bin\{#MyAppE
 Name: "{autoprograms}\{#MyAppName}\Restore Windows Explorer"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"
 
 [Run]
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Flags: waituntilterminated; Check: FileExists(ExpandConstant('{tmp}\vc_redist.x64.exe'))
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux enable"; Flags: runhidden waituntilterminated; Tasks: debsupport
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open Obuntu for Windows Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
 
