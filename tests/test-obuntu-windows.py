@@ -191,6 +191,44 @@ class ObuntuWindowsTests(unittest.TestCase):
                 f"{ps} must never hardcode or redistribute a Windows ISO URL",
             )
 
+    def test_rebrand_and_microsoft_store_packaging(self) -> None:
+        brand_path = REPO_ROOT / "packaging/brand.json"
+        self.assertTrue(brand_path.is_file(), "packaging/brand.json missing")
+        brand = json.loads(brand_path.read_text(encoding="utf-8"))
+        for key in (
+            "app_name",
+            "short_name",
+            "publisher",
+            "package_identifier",
+            "install_dir_name",
+            "installer_base_prefix",
+            "app_guid",
+            "privacy_url",
+            "store_switches",
+            "azure_trusted_signing",
+        ):
+            self.assertIn(key, brand, f"brand.json missing {key}")
+
+        self.assertTrue((REPO_ROOT / "PRIVACY.md").is_file(), "PRIVACY.md missing")
+        self.assertTrue(
+            (REPO_ROOT / "packaging/store/build-store-release.ps1").is_file(),
+            "build-store-release.ps1 missing",
+        )
+        self.assertTrue(
+            (REPO_ROOT / ".github/workflows/release-store.yml").is_file(),
+            "release-store.yml missing",
+        )
+
+        iss = (REPO_ROOT / "packaging/inno/obuntu-windows.iss").read_text(encoding="utf-8")
+        for req in (
+            "#ifndef MyAppName",
+            "#ifndef MyInstallerPrefix",
+            "skipifsilent",
+            "greeter uninstall",
+            "shell restore",
+        ):
+            self.assertIn(req, iss, f"Inno Setup Store compliance / rebrand hook missing: {req}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

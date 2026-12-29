@@ -1,0 +1,49 @@
+{
+  "$schema": "./brand.schema.json",
+  "_comment": "Single source of truth for rebranding, Inno Setup installer, WinGet manifests, Azure Trusted Signing, and Microsoft Store Win32 submissions. Edit this file once when finalizing the new brand name.",
+  "app_name": "Obuntu for Windows",
+  "short_name": "Obuntu",
+  "publisher": "Obuntu OS",
+  "publisher_id": "Obuntu",
+  "package_identifier": "Obuntu.ObuntuWindows",
+  "moniker": "obuntu-win",
+  "install_dir_name": "Obuntu",
+  "installer_base_prefix": "ObuntuWindows-Setup",
+  "app_guid": "{8F9D4A6B-3E2C-4C81-9E15-0B0A7C1D4E92}",
+  "primary_exe": "obuntu-win.exe",
+  "repo_owner": "obuntu-os",
+  "repo_name": "obuntu-windows",
+  "quickshell_repo": "obuntu-os/quickshell",
+  "flea_repo": "obuntu-os/flea",
+  "website_url": "https://github.com/obuntu-os/obuntu-windows",
+  "publisher_url": "https://github.com/obuntu-os",
+  "support_url": "https://github.com/obuntu-os/obuntu-windows/issues",
+  "privacy_url": "https://github.com/obuntu-os/obuntu-windows/blob/master/PRIVACY.md",
+  "license": "MIT",
+  "license_url": "https://github.com/obuntu-os/obuntu-windows/blob/master/LICENSE",
+  "short_description": "Native Rust tiling window manager, Qt6/QML desktop shell, GPUI file manager, and security-preserving Windows performance optimization.",
+  "description": "A native Windows 10/11 desktop shell, Hyprland-style tiling window manager, GPUI file manager, and reversible Windows bloat/boot optimizer that keeps Windows Defender, Firewall, UAC, BitLocker, Secure Boot, Windows Hello, and Windows Update 100% intact.",
+  "store_category": "Utilities & tools",
+  "tags": [
+    "desktop",
+    "tiling",
+    "window-manager",
+    "quickshell",
+    "hyprland",
+    "flea",
+    "productivity",
+    "performance",
+    "rust"
+  ],
+  "store_switches": {
+    "silent_install": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    "silent_with_progress": "/SILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    "silent_uninstall": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+  },
+  "azure_trusted_signing": {
+    "endpoint": "https://uks.codesigning.azure.net/",
+    "account_name": "REPLACE_WITH_TRUSTED_SIGNING_ACCOUNT",
+    "certificate_profile_name": "REPLACE_WITH_CERT_PROFILE",
+    "timestamp_url": "http://timestamp.acs.microsoft.com"
+  }
+}

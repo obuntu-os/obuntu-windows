@@ -582,9 +582,19 @@ fn check_control_gate(owner: &str, caption: &str, from_mcp: bool) -> Result<AiCo
                 let dy = (pt.y - ly).abs();
                 if dx + dy > 65 {
                     st.aborted = true;
+                    st.paused = true;
                     st.caption = "Human mouse takeover detected".into();
                     st.updated_unix = now_unix();
                     let _ = save_control_state(&ai_dir, &st);
+                    write_computer_hud(
+                        true,
+                        "paused",
+                        "Paused — You have control",
+                        0,
+                        None,
+                        "",
+                        "takeover",
+                    );
                     return Err("ABORTED: physical mouse movement detected — human owns cursor".into());
                 }
             }
@@ -1185,6 +1195,142 @@ pub fn computer_open_url(url: &str, from_mcp: bool) -> Result<String, String> {
     Ok(format!("Opened URL in chosen browser"))
 }
 
+/// Exact `hud.json` path watched by `shell.qml`, `TopBar.qml`, `ComputerOverlay.qml`, and `PilotPanel.qml`
+/// (`Quickshell.env("XDG_RUNTIME_DIR") + "/obuntu/computer/hud.json"` -> `%LOCALAPPDATA%\Obuntu\run\obuntu\computer\hud.json`).
+pub fn computer_hud_path() -> std::path::PathBuf {
+    default_state_root()
+        .join("run")
+        .join("obuntu")
+        .join("computer")
+        .join("hud.json")
+}
+
+/// Atomically publishes live Computer Use HUD state so `TopBar` + `ComputerOverlay` (bottom pill,
+/// step counter, live caption, click ripple & Pause/Stop buttons) match Obuntu Linux 1:1.
+pub fn write_computer_hud(
+    active: bool,
+    status: &str,
+    caption: &str,
+    step: u32,
+    ripple: Option<(i32, i32)>,
+    target_label: &str,
+    paused_reason: &str,
+) {
+    let dst = computer_hud_path();
+    if let Some(p) = dst.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let ripple_val = ripple.map(|(x, y)| json!({ "x": x, "y": y }));
+    let payload = json!({
+        "active": active,
+        "capturing": false,
+        "status": status,
+        "owner": "mcp",
+        "owner_label": "AI Agent",
+        "control": if active && status == "active" { "mcp" } else { "user" },
+        "caption": caption.chars().take(72).collect::<String>(),
+        "step": step,
+        "max_steps": 0,
+        "target": Value::Null,
+        "target_label": target_label.chars().take(48).collect::<String>(),
+        "ripple": ripple_val,
+        "paused_reason": paused_reason,
+        "mouse_free": false,
+        "pid": std::process::id(),
+        "ts": now_unix() as f64,
+    });
+    let tmp = dst.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
+/// Handles `obuntu-computer pilot ...` CLI invocations from `ComputerOverlay.qml` & `PilotPanel.qml`
+/// (Pause/Continue/Take Over/Hand Back/Panel/Status/Prefs/Backends — 100% native Windows parity).
+pub fn handle_obuntu_computer_cli(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let action = if sub == "pilot" {
+        args.get(1).map(String::as_str).unwrap_or("status")
+    } else {
+        sub
+    };
+    let ai_dir = default_ai_dir();
+    match action {
+        "toggle" | "pause" => {
+            let mut st = load_control_state(&ai_dir);
+            let now_paused = if action == "pause" { true } else { !st.paused };
+            st.paused = now_paused;
+            st.updated_unix = now_unix();
+            let _ = save_control_state(&ai_dir, &st);
+            write_computer_hud(
+                true,
+                if now_paused { "paused" } else { "active" },
+                if now_paused { "Paused — You have control" } else { "AI Agent resumed" },
+                0,
+                None,
+                "",
+                if now_paused { "user" } else { "" },
+            );
+            Ok(())
+        }
+        "continue" | "handback" => {
+            let mut st = load_control_state(&ai_dir);
+            st.paused = false;
+            st.aborted = false;
+            st.updated_unix = now_unix();
+            let _ = save_control_state(&ai_dir, &st);
+            write_computer_hud(true, "active", "AI Agent in control", 0, None, "", "");
+            Ok(())
+        }
+        "handle" => {
+            let mut st = load_control_state(&ai_dir);
+            st.paused = true;
+            st.updated_unix = now_unix();
+            let _ = save_control_state(&ai_dir, &st);
+            write_computer_hud(true, "paused", "You are handling this step", 0, None, "", "handoff");
+            Ok(())
+        }
+        "stop" | "abort" => computer_stop(true),
+        "panel" => {
+            let qs_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("qs.exe")))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| default_state_root().join("bin").join("qs.exe"));
+            let _ = Command::new(qs_exe)
+                .args(["ipc", "call", "pilot", "toggle"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            Ok(())
+        }
+        "prefs" => {
+            println!("{}", json!({ "mode": "do", "mouse_free": false, "confirm_sensitive": true }));
+            Ok(())
+        }
+        "backends" => {
+            println!("{}", json!([{
+                "id": "windows-mcp",
+                "label": "Obuntu Computer Use (Win32)",
+                "model": "native-win32",
+                "privacy": "local",
+                "available": true
+            }]));
+            Ok(())
+        }
+        "tasks" => {
+            println!("[]");
+            Ok(())
+        }
+        _ => {
+            let st = load_control_state(&ai_dir);
+            println!("{}", serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()));
+            Ok(())
+        }
+    }
+}
+
 pub fn computer_stop(owner_abort: bool) -> Result<(), String> {
     let ai_dir = default_ai_dir();
     let st = AiControlState {
@@ -1198,6 +1344,15 @@ pub fn computer_stop(owner_abort: bool) -> Result<(), String> {
         updated_unix: now_unix(),
     };
     save_control_state(&ai_dir, &st)?;
+    write_computer_hud(
+        false,
+        if owner_abort { "aborted" } else { "done" },
+        if owner_abort { "Stopped by user" } else { "Done" },
+        0,
+        None,
+        "",
+        "",
+    );
     append_audit_entry(
         &ai_dir,
         "computer_stop",
@@ -1211,8 +1366,40 @@ pub fn computer_stop(owner_abort: bool) -> Result<(), String> {
 // 4. Local Stdio JSON-RPC 2.0 MCP Server (`obuntu-win mcp [--computer]`)
 // ============================================================================
 
+static MCP_COMPUTER_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn handle_mcp_tool_call(name: &str, args: &Value, allow_computer_tools: bool) -> (bool, String) {
     let ai_dir = default_ai_dir();
+    if allow_computer_tools && name.starts_with("computer_") && name != "computer_stop" {
+        let step = MCP_COMPUTER_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let cap = args
+            .get("caption")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| match name {
+                "computer_observe" => "Observing screen".into(),
+                "computer_extract_text" => "Reading window text".into(),
+                "computer_click" => format!("Click: {}", args.get("target").and_then(Value::as_str).unwrap_or("")),
+                "computer_hover" => format!("Hover: {}", args.get("target").and_then(Value::as_str).unwrap_or("")),
+                "computer_drag" => "Dragging element".into(),
+                "computer_type" => "Typing text".into(),
+                "computer_key" => format!("Key: {}", args.get("combo").and_then(Value::as_str).unwrap_or("")),
+                "computer_scroll" => format!("Scroll {}", args.get("direction").and_then(Value::as_str).unwrap_or("down")),
+                "computer_focus_window" => format!("Focus: {}", args.get("query").and_then(Value::as_str).unwrap_or("")),
+                "computer_open_app" => format!("Opening {}", args.get("name").and_then(Value::as_str).unwrap_or("app")),
+                "computer_open_url" => "Opening URL".into(),
+                "computer_browser" => format!("Browser: {}", args.get("action").and_then(Value::as_str).unwrap_or("tabs")),
+                _ => name.replace('_', " "),
+            });
+        let target_label = args
+            .get("target")
+            .or_else(|| args.get("name"))
+            .or_else(|| args.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        write_computer_hud(true, "active", &cap, step, None, target_label, "");
+    }
     let result: Result<String, String> = match name {
         "obuntu_system_health" => {
             let fp = collect_footprint();

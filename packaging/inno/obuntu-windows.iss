@@ -4,46 +4,70 @@
 ; Uninstall automatically restores explorer.exe cleanly.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
+#endif
+#ifndef MyAppName
+  #define MyAppName "Obuntu for Windows"
+#endif
+#ifndef MyShortName
+  #define MyShortName "Obuntu"
+#endif
+#ifndef MyAppPublisher
+  #define MyAppPublisher "Obuntu OS"
+#endif
+#ifndef MyAppURL
+  #define MyAppURL "https://github.com/obuntu-os/obuntu-windows"
+#endif
+#ifndef MyAppSupportURL
+  #define MyAppSupportURL "https://github.com/obuntu-os/obuntu-windows/issues"
+#endif
+#ifndef MyInstallDirName
+  #define MyInstallDirName "Obuntu"
+#endif
+#ifndef MyInstallerPrefix
+  #define MyInstallerPrefix "ObuntuWindows-Setup"
+#endif
+#ifndef MyAppGuid
+  #define MyAppGuid "{8F9D4A6B-3E2C-4C81-9E15-0B0A7C1D4E92}"
+#endif
+#ifndef MyAppExeName
+  #define MyAppExeName "obuntu-win.exe"
 #endif
 
-#define MyAppName "Obuntu for Windows"
-#define MyAppPublisher "Obuntu OS"
-#define MyAppURL "https://github.com/obuntu-os/obuntu-windows"
-#define MyAppExeName "obuntu-win.exe"
-
 [Setup]
-AppId={{8F9D4A6B-3E2C-4C81-9E15-0B0A7C1D4E92}
+AppId={{{#MyAppGuid}}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL={#MyAppURL}/issues
+AppSupportURL={#MyAppSupportURL}
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\Obuntu
+DefaultDirName={autopf}\{#MyInstallDirName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\..\dist\installer
-OutputBaseFilename=ObuntuWindows-Setup-v{#MyAppVersion}-x64
+OutputBaseFilename={#MyInstallerPrefix}-v{#MyAppVersion}-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\bin\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
 CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "addpath"; Description: "Add Obuntu for Windows CLI to system PATH"; Flags: checkedonce
-Name: "debsupport"; Description: "Optional: Enable native zero-WSL Obuntu .deb & CLI shims (undo anytime via 'obuntu-win linux undo')"; Flags: unchecked
-Name: "launchsetup"; Description: "Launch interactive Obuntu Setup wizard after install"; Flags: unchecked
+Name: "addpath"; Description: "Add {#MyAppName} CLI to system PATH"; Flags: checkedonce
+Name: "debsupport"; Description: "Optional: Enable native zero-WSL .deb & CLI shims (undo anytime via '{#MyAppExeName} linux undo')"; Flags: unchecked
+Name: "launchsetup"; Description: "Open interactive {#MyShortName} Setup Wizard after install (opt-in desktop, slimming & fast boot)"; Flags: checkedonce
 
 [Files]
 ; Core Obuntu for Windows native Rust binaries (built in dist\windows\)
@@ -65,18 +89,21 @@ Source: "..\..\windows\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion re
 Source: "..\..\windows\fonts\SymbolsNerdFontMono-Regular.ttf"; DestDir: "{autofonts}"; FontInstall: "Symbols Nerd Font Mono"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}\Obuntu Setup"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"
-Name: "{autoprograms}\{#MyAppName}\Obuntu Doctor"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "doctor"
+Name: "{autoprograms}\{#MyAppName}\{#MyShortName} Setup"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"
+Name: "{autoprograms}\{#MyAppName}\{#MyShortName} Doctor"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "doctor"
 Name: "{autoprograms}\{#MyAppName}\Restore Windows Explorer"; Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"
 
 [Run]
+; Microsoft Store Win32 compliance: NEVER silently replace explorer.exe, modify services, or alter boot
+; during /VERYSILENT Store installation! Users explicitly opt in via the Setup Wizard or CLI.
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Flags: waituntilterminated; Check: FileExists(ExpandConstant('{tmp}\vc_redist.x64.exe'))
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "mcp register"; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux enable"; Flags: runhidden waituntilterminated; Tasks: debsupport
-Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open Obuntu for Windows Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
+Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open {#MyAppName} Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
 
 [UninstallRun]
-; Always cleanly unregister experimental greeter, undo optional .deb shims & restore default explorer.exe shell before removing binaries!
+; Microsoft Store Win32 compliance: always cleanly unregister optional greeter, undo .deb shims,
+; and restore default explorer.exe shell before removing binaries so the OS is left 100% stock.
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "greeter uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuUninstallGreeter"
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux undo"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuUndoDeb"
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuRestoreExplorer"

@@ -126,6 +126,7 @@ pub fn dispatch_qml_shim(cmd: &str, args: &[String]) -> Option<Result<(), String
         "obuntu-hotkeys" => Some(handle_obuntu_hotkeys(args)),
         "obuntu-icons" => Some(crate::win_qml_extra::handle_obuntu_icons(args)),
         "obuntu-heavy" => Some(crate::win_qml_extra::handle_obuntu_heavy(args)),
+        "obuntu-computer" => Some(crate::win_ai::handle_obuntu_computer_cli(args)),
         "obuntu-computer-esc" => Some(crate::win_ai::computer_stop(true)),
         "obuntu-default-apps" => Some(handle_obuntu_default_apps(args)),
         "obuntu-restart" => Some(handle_obuntu_restart(args)),

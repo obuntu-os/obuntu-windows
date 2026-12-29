@@ -1,0 +1,168 @@
+name: Release Signed Microsoft Store & WinGet Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer version (e.g. 0.2.0)'
+        required: true
+        default: '0.2.0'
+      require_signing:
+        description: 'Fail if Azure Trusted Signing credentials are not configured (set true for Microsoft Store / WinGet release)'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Upload signed installer, SHA256, WinGet manifests & Store submission JSON to GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-sign-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version & brand metadata from packaging/brand.json
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $brand = Get-Content -Raw packaging/brand.json | ConvertFrom-Json
+          $ver = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" -replace '^v', '' }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid SemVer: $ver" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prefix=$($brand.installer_base_prefix)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pkg_id=$($brand.package_identifier)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "qs_repo=$($brand.quickshell_repo)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "flea_repo=$($brand.flea_repo)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ts_endpoint=$($brand.azure_trusted_signing.endpoint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ts_account=$($brand.azure_trusted_signing.account_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ts_profile=$($brand.azure_trusted_signing.certificate_profile_name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $hasAzure = ("${{ secrets.AZURE_CLIENT_ID }}" -ne "") -and ("${{ secrets.AZURE_TENANT_ID }}" -ne "") -and ("${{ secrets.AZURE_SUBSCRIPTION_ID }}" -ne "")
+          "has_azure=$hasAzure" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ("${{ inputs.require_signing }}" -eq "true" -and -not $hasAzure) {
+            throw "require_signing=true but AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_SUBSCRIPTION_ID secrets are not set."
+          }
+
+      - name: Setup Rust MSVC & build native Windows binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup target add x86_64-pc-windows-msvc
+          Push-Location rust\obuntu-win
+          cargo build --release --workspace --target x86_64-pc-windows-msvc
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path dist\windows | Out-Null
+          Copy-Item rust\obuntu-win\target\x86_64-pc-windows-msvc\release\obuntu-win.exe dist\windows\ -Force
+          Copy-Item rust\obuntu-win\target\x86_64-pc-windows-msvc\release\obuntu-win-shell.exe dist\windows\ -Force
+          Copy-Item rust\obuntu-win\target\x86_64-pc-windows-msvc\release\obuntu-win-wm.exe dist\windows\ -Force
+          Copy-Item rust\obuntu-win\target\x86_64-pc-windows-msvc\release\obuntu-win-files.exe dist\windows\ -Force
+
+      - name: Build ObuntuCredentialProvider.dll (MSVC C++20)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S windows\greeter\ObuntuCredentialProvider -B build\cp -A x64
+          cmake --build build\cp --config Release
+          Copy-Item build\cp\Release\ObuntuCredentialProvider.dll dist\windows\ -Force
+
+      - name: Stage bundled Quickshell Qt6/QML + GPUI Flea + VC++ Redistributable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist\bundle, dist\tmp | Out-Null
+          curl.exe -fsSL -o dist\tmp\quickshell.zip "https://github.com/${{ steps.meta.outputs.qs_repo }}/releases/download/win-latest/quickshell-windows-x86_64.zip"
+          Expand-Archive -Path dist\tmp\quickshell.zip -DestinationPath dist\bundle -Force
+          curl.exe -fsSL -o dist\tmp\flea.zip "https://github.com/${{ steps.meta.outputs.flea_repo }}/releases/download/win-latest/flea-windows-x86_64.zip"
+          Expand-Archive -Path dist\tmp\flea.zip -DestinationPath dist\bundle -Force
+          curl.exe -fsSL -o dist\bundle\vc_redist.x64.exe "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+      - name: Azure Login (OIDC) for Trusted Signing
+        if: steps.meta.outputs.has_azure == 'True'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Authenticode-sign payload binaries via Azure Trusted Signing
+        if: steps.meta.outputs.has_azure == 'True'
+        uses: azure/trusted-signing-action@v0.5.3
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT || steps.meta.outputs.ts_endpoint }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT || steps.meta.outputs.ts_account }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE || steps.meta.outputs.ts_profile }}
+          files-folder: dist
+          files-folder-filter: 'obuntu-win.exe,obuntu-win-shell.exe,obuntu-win-wm.exe,obuntu-win-files.exe,ObuntuCredentialProvider.dll,quickshell.exe,qs.exe,flea.exe,flea-gui.exe'
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Install Inno Setup 6 & build brand-parameterized Store installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Authenticode-sign final installer via Azure Trusted Signing
+        if: steps.meta.outputs.has_azure == 'True'
+        uses: azure/trusted-signing-action@v0.5.3
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT || steps.meta.outputs.ts_endpoint }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT || steps.meta.outputs.ts_account }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE || steps.meta.outputs.ts_profile }}
+          files: dist\installer\${{ steps.meta.outputs.prefix }}-v${{ steps.meta.outputs.version }}-x64.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Recompute SHA-256 & WinGet manifests after signing
+        if: steps.meta.outputs.has_azure == 'True'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "dist\installer\${{ steps.meta.outputs.prefix }}-v${{ steps.meta.outputs.version }}-x64.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne "Valid") { throw "Signed installer signature invalid: $($sig.Status)" }
+          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}" -SkipInstallerBuild
+
+      - name: Upload Store & WinGet Release Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-release-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/installer/*.exe
+            dist/installer/*.sha256
+            dist/winget/**
+            dist/store/partner-center-submission.json
+
+      - name: Publish GitHub Release (tags or publish_release=true)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "v$ver"
+          $exe = "dist\installer\${{ steps.meta.outputs.prefix }}-v$ver-x64.exe"
+          $sha = "$exe.sha256"
+          $sub = "dist\store\partner-center-submission.json"
+          if (-not (gh release view $tag 2>$null)) {
+            gh release create $tag $exe $sha $sub --title "Release $tag" --generate-notes
+          } else {
+            gh release upload $tag $exe $sha $sub --clobber
+          }
