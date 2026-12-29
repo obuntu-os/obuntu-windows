@@ -1645,11 +1645,80 @@ fn run_bounded_cmd(program: &str, args: &[&str], timeout_secs: u64) -> bool {
     false
 }
 
+/// Bounded command runner that captures stdout without ever deadlocking on full pipes or hanging forever.
+fn run_bounded_cmd_capture(program: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stdout;
+        let _ = r.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if ok {
+        reader.join().ok()
+    } else {
+        None
+    }
+}
+
+/// Keeps the PC awake while long-running disk slimming (CompactOS / DISM) executes.
+struct SlimKeepAwakeGuard;
+
+impl SlimKeepAwakeGuard {
+    fn acquire(dry_run: bool) -> Self {
+        if !dry_run {
+            extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            // ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
+            unsafe {
+                let _ = SetThreadExecutionState(0x8000_0000 | 0x0000_0001);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for SlimKeepAwakeGuard {
+    fn drop(&mut self) {
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        unsafe {
+            let _ = SetThreadExecutionState(0x8000_0000);
+        }
+    }
+}
+
 /// Extreme, 100% security-safe, reversible Windows footprint slimmer:
 /// brings RAM, process count (`svchost.exe` + `Memory Compression` + OEM/per-user bloat),
 /// visual/NTFS overhead, and `C:` disk footprint as close to Obuntu Linux as possible
 /// WITHOUT touching Windows Update, Defender, Firewall, UAC, BitLocker, Secure Boot, or login.
 pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, String> {
+    let _awake_guard = SlimKeepAwakeGuard::acquire(dry_run);
     let svcs = ServicesManifest::embedded()?;
     let before = collect_footprint();
 
@@ -1922,25 +1991,9 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 5. Microsoft-supported WinSxS superseded component cleanup (/ResetBase reclaims 1.5-4 GiB!)
-    //    BEFORE capability removal (avoids 0x800f0806 lock; keeps Windows Update 100% intact)
-    let mut winsxs_ran = false;
-    if opts.winsxs_cleanup {
-        if dry_run {
-            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase");
-            winsxs_ran = true;
-        } else {
-            println!("[slim] Running DISM StartComponentCleanup /ResetBase (safe WinSxS baseline cleanup)...");
-            winsxs_ran = run_bounded_cmd(
-                "dism.exe",
-                &["/Online", "/Cleanup-Image", "/StartComponentCleanup", "/ResetBase"],
-                480,
-            );
-            println!("[slim] DISM StartComponentCleanup /ResetBase finished (ok={winsxs_ran}).");
-        }
-    }
-
-    // 5b. Optional official Microsoft Reserved Storage disable (frees 4-7 GiB on C:; Windows Update stays 100% intact)
+    // 5. Optional official Microsoft Reserved Storage disable (frees 4-7 GiB on C:; Windows Update stays 100% intact).
+    //    MUST run BEFORE heavy DISM servicing (/ResetBase or capability removal) so Windows never returns 0x800f0978
+    //    ("reserved storage is in use by servicing").
     let mut reserved_storage_disabled = false;
     if opts.disable_reserved_storage {
         if dry_run {
@@ -1957,30 +2010,26 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 6. Remove verified unused Windows Optional Capabilities (FODs) — pre-query once so already-absent caps take 0s!
+    // 6. Remove verified unused Windows Optional Capabilities (FODs) — bounded pre-query so already-absent caps take 0s and never hang!
     let cap_count = svcs.safe_capabilities_remove.len();
     if opts.remove_capabilities && cap_count > 0 {
         if dry_run {
             println!(
                 "[dry-run] [slim] Would remove up to {cap_count} unused Windows Optional Capabilities (StepsRecorder, QuickAssist, IE11, WordPad, FaxScan, WMP, OneSync)"
             );
-        } else {
-            let installed_caps_table = Command::new("dism.exe")
-                .args(["/Online", "/Get-Capabilities", "/Format:Table"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
-                .unwrap_or_default();
+        } else if let Some(raw_caps) = run_bounded_cmd_capture(
+            "dism.exe",
+            &["/Online", "/Get-Capabilities", "/Format:Table"],
+            120,
+        ) {
+            let installed_caps_table = raw_caps.to_ascii_lowercase();
             let mut removed_caps = 0usize;
             for cap in &svcs.safe_capabilities_remove {
                 let cap_low = cap.to_ascii_lowercase();
-                let is_installed = installed_caps_table.is_empty()
-                    || installed_caps_table.lines().any(|l| {
-                        let t = l.trim();
-                        t.starts_with(&cap_low) && t.contains("installed") && !t.contains("not present")
-                    });
+                let is_installed = installed_caps_table.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with(&cap_low) && t.contains("installed") && !t.contains("not present")
+                });
                 if !is_installed {
                     continue;
                 }
@@ -1994,35 +2043,33 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 }
             }
             println!("[slim] Swept unused Windows Optional Capabilities via dism.exe ({removed_caps} newly removed of {cap_count} checked).");
+        } else {
+            println!("[slim] Skipped Optional Capabilities sweep (dism query busy/timed out).");
         }
     }
 
-    // 6b. Remove payload of unused non-security Windows Optional Features — pre-query once so already-disabled features take 0s!
+    // 6b. Remove payload of unused non-security Windows Optional Features — bounded pre-query so already-disabled features take 0s and never hang!
     let opt_feat_count = svcs.safe_optional_features_remove.len();
     if opts.remove_optional_features && opt_feat_count > 0 {
         if dry_run {
             println!(
                 "[dry-run] [slim] Would disable & remove payload (/Remove) for {opt_feat_count} unused optional features (XPS, WorkFolders, WMP, SMB1, IE11, Recall, SearchEngine)"
             );
-        } else {
-            let features_table = Command::new("dism.exe")
-                .args(["/Online", "/Get-Features", "/Format:Table"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
-                .unwrap_or_default();
+        } else if let Some(raw_feats) = run_bounded_cmd_capture(
+            "dism.exe",
+            &["/Online", "/Get-Features", "/Format:Table"],
+            120,
+        ) {
+            let features_table = raw_feats.to_ascii_lowercase();
             let mut removed_feats = 0usize;
             for feat in &svcs.safe_optional_features_remove {
                 let feat_low = feat.to_ascii_lowercase();
-                let is_enabled = features_table.is_empty()
-                    || features_table.lines().any(|l| {
-                        let mut cols = l.split('|').map(str::trim);
-                        let name = cols.next().unwrap_or("");
-                        let state = cols.next().unwrap_or("");
-                        name == feat_low && state == "enabled"
-                    });
+                let is_enabled = features_table.lines().any(|l| {
+                    let mut cols = l.split('|').map(str::trim);
+                    let name = cols.next().unwrap_or("");
+                    let state = cols.next().unwrap_or("");
+                    name == feat_low && state == "enabled"
+                });
                 if !is_enabled {
                     continue;
                 }
@@ -2036,6 +2083,8 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                 }
             }
             println!("[slim] Swept unused Windows Optional Features via dism.exe ({removed_feats} newly removed of {opt_feat_count} checked).");
+        } else {
+            println!("[slim] Skipped Optional Features sweep (dism query busy/timed out).");
         }
     }
 
@@ -2252,7 +2301,26 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 10b. Apply safe boot-path optimization (DelayedAutostart, stale RunOnce, zero logon delay)
+    // 10b. Microsoft-supported WinSxS superseded component cleanup (/ResetBase reclaims 1.5-4 GiB!)
+    //      Runs LAST after Reserved Storage, Capabilities/Features, and CompactOS so it purges newly
+    //      unreferenced component payloads AND can never trigger 0x800f0978 or block earlier DISM steps.
+    let mut winsxs_ran = false;
+    if opts.winsxs_cleanup {
+        if dry_run {
+            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase");
+            winsxs_ran = true;
+        } else {
+            println!("[slim] Running DISM StartComponentCleanup /ResetBase (safe WinSxS baseline cleanup)...");
+            winsxs_ran = run_bounded_cmd(
+                "dism.exe",
+                &["/Online", "/Cleanup-Image", "/StartComponentCleanup", "/ResetBase"],
+                900,
+            );
+            println!("[slim] DISM StartComponentCleanup /ResetBase finished (ok={winsxs_ran}).");
+        }
+    }
+
+    // 10c. Apply safe boot-path optimization (DelayedAutostart, stale RunOnce, zero logon delay)
     let _ = crate::win_boot::run_boot_optimize(dry_run);
 
     // 11. Kill waste processes + purge OS standby/modified page lists (never inflates Memory Compression!)
