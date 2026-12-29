@@ -7,11 +7,12 @@ use crate::win_ops::{
     send_wm_ipc, smart_open,
 };
 use obuntu_win_core::ai_control::{
-    append_audit_entry, default_ai_dir, default_installed_ai_policy, detect_sensitive_action,
-    load_ai_policy, load_control_state, mcp_tools_list, merge_codex_toml_mcp_config,
-    merge_mcp_json_config, now_unix, render_mcp_client_config, save_ai_policy, save_control_state,
-    AiControlState, AiPolicy, MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES, WINDOWS_AI_POLICIES,
-    WINDOWS_AI_PROCESSES,
+    append_audit_entry, apply_computer_stop, apply_mouse_yank_takeover,
+    apply_user_resume_or_handback, build_idle_computer_hud_json, default_ai_dir,
+    default_installed_ai_policy, detect_sensitive_action, load_ai_policy, load_control_state,
+    mcp_tools_list, merge_codex_toml_mcp_config, merge_mcp_json_config, now_unix,
+    render_mcp_client_config, save_ai_policy, save_control_state, AiControlState, AiPolicy,
+    MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES, WINDOWS_AI_POLICIES, WINDOWS_AI_PROCESSES,
 };
 use obuntu_win_core::browsers::resolve_preferred_browser;
 use obuntu_win_core::ipc::{WmCommand, WmResponse};
@@ -581,10 +582,7 @@ fn check_control_gate(owner: &str, caption: &str, from_mcp: bool) -> Result<AiCo
                 let dx = (pt.x - lx).abs();
                 let dy = (pt.y - ly).abs();
                 if dx + dy > 65 {
-                    st.aborted = true;
-                    st.paused = true;
-                    st.caption = "Human mouse takeover detected".into();
-                    st.updated_unix = now_unix();
+                    apply_mouse_yank_takeover(&mut st, now_unix());
                     let _ = save_control_state(&ai_dir, &st);
                     write_computer_hud(
                         true,
@@ -606,6 +604,10 @@ fn check_control_gate(owner: &str, caption: &str, from_mcp: bool) -> Result<AiCo
     st.caption = caption.chars().take(48).collect();
     st.updated_unix = now_unix();
     let _ = save_control_state(&ai_dir, &st);
+    if from_mcp {
+        let step = MCP_COMPUTER_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        write_computer_hud(true, "active", &st.caption, step, None, "", "");
+    }
     Ok(st)
 }
 
@@ -1247,8 +1249,24 @@ pub fn write_computer_hud(
     }
 }
 
+/// Atomically resets `hud.json` to clean `idle` so `ComputerOverlay.qml` & `TopBar.qml`
+/// dismiss immediately and never get trapped showing a buttonless `"Stopped by user"` or `"Done"` pill.
+pub fn write_computer_hud_idle() {
+    let dst = computer_hud_path();
+    if let Some(p) = dst.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let payload = build_idle_computer_hud_json(now_unix());
+    let tmp = dst.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
 /// Handles `obuntu-computer pilot ...` CLI invocations from `ComputerOverlay.qml` & `PilotPanel.qml`
-/// (Pause/Continue/Take Over/Hand Back/Panel/Status/Prefs/Backends — 100% native Windows parity).
+/// (Pause/Continue/Take Over/Hand Back/Clear/Panel/Status/Prefs/Backends — 100% native Windows parity).
 pub fn handle_obuntu_computer_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let action = if sub == "pilot" {
@@ -1262,31 +1280,47 @@ pub fn handle_obuntu_computer_cli(args: &[String]) -> Result<(), String> {
             let mut st = load_control_state(&ai_dir);
             let now_paused = if action == "pause" { true } else { !st.paused };
             st.paused = now_paused;
+            if !now_paused {
+                st.aborted = false;
+                st.last_cursor_x = None;
+                st.last_cursor_y = None;
+            }
             st.updated_unix = now_unix();
             let _ = save_control_state(&ai_dir, &st);
-            write_computer_hud(
-                true,
-                if now_paused { "paused" } else { "active" },
-                if now_paused { "Paused — You have control" } else { "AI Agent resumed" },
-                0,
-                None,
-                "",
-                if now_paused { "user" } else { "" },
-            );
+            if now_paused {
+                write_computer_hud(
+                    true,
+                    "paused",
+                    "Paused — You have control",
+                    0,
+                    None,
+                    "",
+                    "user",
+                );
+            } else {
+                write_computer_hud_idle();
+            }
             Ok(())
         }
-        "continue" | "handback" => {
+        "continue" | "handback" | "resume" => {
             let mut st = load_control_state(&ai_dir);
-            st.paused = false;
-            st.aborted = false;
-            st.updated_unix = now_unix();
+            apply_user_resume_or_handback(&mut st, now_unix());
             let _ = save_control_state(&ai_dir, &st);
-            write_computer_hud(true, "active", "AI Agent in control", 0, None, "", "");
+            write_computer_hud_idle();
             Ok(())
         }
-        "handle" => {
+        "clear-stale-card" | "clear" | "dismiss" | "idle" | "reset" => {
+            let mut st = load_control_state(&ai_dir);
+            apply_user_resume_or_handback(&mut st, now_unix());
+            let _ = save_control_state(&ai_dir, &st);
+            write_computer_hud_idle();
+            Ok(())
+        }
+        "handle" | "takeover" => {
             let mut st = load_control_state(&ai_dir);
             st.paused = true;
+            st.last_cursor_x = None;
+            st.last_cursor_y = None;
             st.updated_unix = now_unix();
             let _ = save_control_state(&ai_dir, &st);
             write_computer_hud(true, "paused", "You are handling this step", 0, None, "", "handoff");
@@ -1333,26 +1367,19 @@ pub fn handle_obuntu_computer_cli(args: &[String]) -> Result<(), String> {
 
 pub fn computer_stop(owner_abort: bool) -> Result<(), String> {
     let ai_dir = default_ai_dir();
-    let st = AiControlState {
-        owner: None,
-        pid: None,
-        paused: false,
-        aborted: owner_abort,
-        caption: String::new(),
-        last_cursor_x: None,
-        last_cursor_y: None,
-        updated_unix: now_unix(),
-    };
+    let mut st = load_control_state(&ai_dir);
+    apply_computer_stop(&mut st, owner_abort, now_unix());
     save_control_state(&ai_dir, &st)?;
-    write_computer_hud(
-        false,
-        if owner_abort { "aborted" } else { "done" },
-        if owner_abort { "Stopped by user" } else { "Done" },
-        0,
-        None,
-        "",
-        "",
-    );
+    // Immediately dismiss the HUD to `idle` — `ComputerOverlay.qml` keeps `status === "aborted"`
+    // or `"done"` visible forever with both buttons hidden when `active: false`!
+    write_computer_hud_idle();
+    if owner_abort {
+        let _ = crate::win_ops::send_local_notification(
+            "Obuntu Computer Use",
+            "Stopped — you have full control.",
+            obuntu_win_core::subsystems::NotifyUrgency::Normal,
+        );
+    }
     append_audit_entry(
         &ai_dir,
         "computer_stop",
@@ -1370,36 +1397,6 @@ static MCP_COMPUTER_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 
 fn handle_mcp_tool_call(name: &str, args: &Value, allow_computer_tools: bool) -> (bool, String) {
     let ai_dir = default_ai_dir();
-    if allow_computer_tools && name.starts_with("computer_") && name != "computer_stop" {
-        let step = MCP_COMPUTER_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let cap = args
-            .get("caption")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| match name {
-                "computer_observe" => "Observing screen".into(),
-                "computer_extract_text" => "Reading window text".into(),
-                "computer_click" => format!("Click: {}", args.get("target").and_then(Value::as_str).unwrap_or("")),
-                "computer_hover" => format!("Hover: {}", args.get("target").and_then(Value::as_str).unwrap_or("")),
-                "computer_drag" => "Dragging element".into(),
-                "computer_type" => "Typing text".into(),
-                "computer_key" => format!("Key: {}", args.get("combo").and_then(Value::as_str).unwrap_or("")),
-                "computer_scroll" => format!("Scroll {}", args.get("direction").and_then(Value::as_str).unwrap_or("down")),
-                "computer_focus_window" => format!("Focus: {}", args.get("query").and_then(Value::as_str).unwrap_or("")),
-                "computer_open_app" => format!("Opening {}", args.get("name").and_then(Value::as_str).unwrap_or("app")),
-                "computer_open_url" => "Opening URL".into(),
-                "computer_browser" => format!("Browser: {}", args.get("action").and_then(Value::as_str).unwrap_or("tabs")),
-                _ => name.replace('_', " "),
-            });
-        let target_label = args
-            .get("target")
-            .or_else(|| args.get("name"))
-            .or_else(|| args.get("query"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        write_computer_hud(true, "active", &cap, step, None, target_label, "");
-    }
     let result: Result<String, String> = match name {
         "obuntu_system_health" => {
             let fp = collect_footprint();
@@ -2057,13 +2054,10 @@ pub fn ai_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), Strin
         }
         "resume" => {
             let mut st = load_control_state(&ai_dir);
-            st.paused = false;
-            st.aborted = false;
-            st.last_cursor_x = None;
-            st.last_cursor_y = None;
-            st.updated_unix = now_unix();
+            apply_user_resume_or_handback(&mut st, now_unix());
             save_control_state(&ai_dir, &st)?;
-            println!("[ai] Resumed AI control (cleared pause/abort flags).");
+            write_computer_hud_idle();
+            println!("[ai] Resumed AI control (cleared pause/abort flags and HUD overlay).");
             Ok(())
         }
         "stop" => {

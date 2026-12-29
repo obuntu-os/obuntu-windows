@@ -2754,17 +2754,15 @@ fn seed_quickshell_runtime_files() {
         "ai": { "agents": [], "loaded_models": [], "active_count": 0, "dgpu_state": "none" }
     });
     let _ = std::fs::write(run_dir.join("monitor.json"), mon.to_string());
-    // Seed initial idle Computer Use HUD state so shell.qml & ComputerOverlay.qml attach their
-    // ReadDirectoryChangesW watcher immediately at boot (zero 5s poll timer, <10ms HUD popup!).
+    // Always seed clean idle Computer Use HUD state on shell startup so a stale aborted/done
+    // hud.json from a previous session can never linger on screen, and ReadDirectoryChangesW attaches immediately.
     let comp_dir = run_dir.join("obuntu").join("computer");
     let _ = std::fs::create_dir_all(&comp_dir);
     let hud_path = comp_dir.join("hud.json");
-    if !hud_path.is_file() {
-        let _ = std::fs::write(
-            &hud_path,
-            r#"{"active":false,"status":"idle","step":0,"max_steps":0}"#,
-        );
-    }
+    let _ = std::fs::write(
+        &hud_path,
+        r#"{"active":false,"status":"idle","control":"user","caption":"","step":0,"max_steps":0}"#,
+    );
 }
 
 // ============================================================================

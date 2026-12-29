@@ -406,6 +406,42 @@ fn ai_control_policy_mcp_schemas_and_windows_ai_purge_guards_hold() {
     assert!(inst_pol.mouse_yank_override);
     assert!(inst_pol.require_confirm_sensitive);
 
+    // Mouse-yank -> stop -> user handback/resume lifecycle must never leave stuck HUD or stale cursor
+    let mut ctrl = crate::ai_control::AiControlState {
+        owner: Some("obuntu-pilot".into()),
+        pid: Some(4242),
+        paused: false,
+        aborted: false,
+        caption: "Click: Settings".into(),
+        last_cursor_x: Some(500),
+        last_cursor_y: Some(300),
+        updated_unix: 100,
+    };
+    crate::ai_control::apply_mouse_yank_takeover(&mut ctrl, 101);
+    assert!(ctrl.aborted);
+    assert!(ctrl.paused);
+    assert!(ctrl.last_cursor_x.is_none());
+    assert!(ctrl.last_cursor_y.is_none());
+
+    crate::ai_control::apply_computer_stop(&mut ctrl, true, 102);
+    assert!(ctrl.owner.is_none());
+    assert!(ctrl.pid.is_none());
+    assert!(!ctrl.paused);
+    assert!(ctrl.aborted);
+    assert!(ctrl.last_cursor_x.is_none());
+
+    crate::ai_control::apply_user_resume_or_handback(&mut ctrl, 103);
+    assert!(!ctrl.aborted);
+    assert!(!ctrl.paused);
+    assert!(ctrl.last_cursor_x.is_none());
+    assert!(ctrl.last_cursor_y.is_none());
+
+    let idle_hud = crate::ai_control::build_idle_computer_hud_json(103);
+    assert_eq!(idle_hud["active"], false);
+    assert_eq!(idle_hud["status"], "idle");
+    assert_eq!(idle_hud["control"], "user");
+    assert_eq!(idle_hud["caption"], "");
+
     // Windows AI purge catalog never collides with security guards
     let appx = BloatAppxManifest::embedded().unwrap();
     assert!(WINDOWS_AI_POLICIES.len() >= 20);

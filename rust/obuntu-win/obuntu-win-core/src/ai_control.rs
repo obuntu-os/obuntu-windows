@@ -272,6 +272,63 @@ pub fn save_control_state(ai_dir: &Path, state: &AiControlState) -> Result<(), S
     std::fs::write(ai_dir.join("control.json"), json).map_err(|e| e.to_string())
 }
 
+/// Applies physical mouse-yank takeover cleanly: pauses & aborts the active AI session and
+/// clears stale cursor coordinates so a subsequent user resume/handback won't immediately re-trip.
+pub fn apply_mouse_yank_takeover(state: &mut AiControlState, now: u64) {
+    state.aborted = true;
+    state.paused = true;
+    state.last_cursor_x = None;
+    state.last_cursor_y = None;
+    state.caption = "Human mouse takeover detected".into();
+    state.updated_unix = now;
+}
+
+/// Applies user Resume / Handback cleanly: clears `paused`, `aborted`, and stale cursor coordinates
+/// so the user can hand control back without triggering another spurious mouse-yank abort.
+pub fn apply_user_resume_or_handback(state: &mut AiControlState, now: u64) {
+    state.paused = false;
+    state.aborted = false;
+    state.last_cursor_x = None;
+    state.last_cursor_y = None;
+    state.caption.clear();
+    state.updated_unix = now;
+}
+
+/// Applies `computer_stop(owner_abort)` cleanly: releases ownership and clears stale cursor/pause state.
+pub fn apply_computer_stop(state: &mut AiControlState, owner_abort: bool, now: u64) {
+    state.owner = None;
+    state.pid = None;
+    state.paused = false;
+    state.aborted = owner_abort;
+    state.caption.clear();
+    state.last_cursor_x = None;
+    state.last_cursor_y = None;
+    state.updated_unix = now;
+}
+
+/// Builds a clean idle `hud.json` payload so `ComputerOverlay.qml` (`isVisible: status !== "idle" ...`)
+/// and `TopBar.qml` immediately dismiss all borders, pills, and captions without getting stuck.
+pub fn build_idle_computer_hud_json(now: u64) -> Value {
+    json!({
+        "active": false,
+        "capturing": false,
+        "status": "idle",
+        "owner": "mcp",
+        "owner_label": "AI Agent",
+        "control": "user",
+        "caption": "",
+        "step": 0,
+        "max_steps": 0,
+        "target": Value::Null,
+        "target_label": "",
+        "ripple": Value::Null,
+        "paused_reason": "",
+        "mouse_free": false,
+        "pid": 0,
+        "ts": now as f64,
+    })
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
