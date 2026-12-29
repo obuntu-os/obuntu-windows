@@ -329,11 +329,12 @@ pub fn greeter_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), 
                 return Ok(());
             }
             let _ = win_ops::create_snapshot("pre-greeter-cp", false);
+            let _ = apply_obuntu_lockscreen(None, false);
             win_ops::reg_set_sz(&cp_reg, "", "ObuntuCredentialProvider")?;
             win_ops::reg_set_sz(&com_reg, "", &dll.display().to_string())?;
             win_ops::reg_set_sz(&com_reg, "ThreadingModel", "Apartment")?;
             println!(
-                "[greeter] Registered experimental ObuntuCredentialProvider ({}) — Winlogon native auth preserved.",
+                "[greeter] Registered experimental ObuntuCredentialProvider ({}) + applied clean Obuntu lock/logon styling (Windows Hello / PIN / Password preserved).",
                 dll.display()
             );
             Ok(())

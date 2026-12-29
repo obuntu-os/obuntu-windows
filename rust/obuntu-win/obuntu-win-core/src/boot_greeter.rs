@@ -353,8 +353,8 @@ pub const OBUNTU_LOCKSCREEN_DWORD_POLICIES: &[LockScreenPolicySpec] = &[
     LockScreenPolicySpec {
         path: r"HKLM\SOFTWARE\Policies\Microsoft\Windows\System",
         name: "DisableAcrylicBackgroundOnLogon",
-        value: 0,
-        description: "Use frosted dark Acrylic blur over Obuntu wallpaper (matches hyprlock)",
+        value: 1,
+        description: "Disable heavy Acrylic blur shader on LogonUI for lightweight crisp Obuntu wallpaper",
     },
     LockScreenPolicySpec {
         path: r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
