@@ -77,6 +77,7 @@ USAGE:
   obuntu-win linux status|enable|undo|disable|install-shims|remove-shims|purge-wsl|cmd <name> [--keep-packages] [--dry-run] [--json]
   obuntu-win browser list|auto|pick|set <id>|purge-edge [--force] [--no-install] [--dry-run]
   obuntu-win terminal status|set <auto|ghostty|noctty|ghostwin|wt|pwsh>|install ghostty|uninstall ghostty [--json]
+  obuntu-win install <app|winget-id|owner/repo|--bootstrap-winget>  (native Windows installer: winget + direct fallback)
   obuntu-win doctor [--fix] [--json]
   obuntu-win open <path-or-url>
   obuntu-win shell status|replace|overlay|restore [--kill-waste] [--dry-run]
@@ -1039,6 +1040,20 @@ fn main() {
                     "[linux-dry-run] purge-replaced covers {} replacement groups (include_capabilities={include_caps})",
                     REPLACED_COMPONENTS.len()
                 );
+            }
+        }
+        "install" => {
+            let item = args.get(1).map(String::as_str).unwrap_or("");
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_qml_bridge::install_native_app_cli(item) {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("[linux-dry-run] obuntu-win install '{item}' (native winget + direct HTTPS/GitHub fallback)");
             }
         }
         "terminal" => {
