@@ -11,14 +11,22 @@ use crate::manifests::{
 use crate::theme::{hex_to_colorref, hex_to_dwm_abgr, on_color, ThemeCatalog};
 
 #[test]
-fn embedded_themes_load_all_27_with_obsidian_default() {
+fn embedded_themes_load_all_29_with_osmund_admiralty_and_white_cliffs() {
     let cat = ThemeCatalog::embedded().expect("embedded themes");
-    assert_eq!(cat.count, 27);
-    assert_eq!(cat.themes.len(), 27);
+    assert_eq!(cat.count, 29);
+    assert_eq!(cat.themes.len(), 29);
     let obs = cat.get("obuntu-obsidian").expect("obuntu-obsidian");
     assert_eq!(obs.colors.bg, "#0b0e14");
     assert_eq!(obs.colors.accent, "#3b6dff");
     assert!(!obs.is_light());
+    let adm = cat.get("osmund-admiralty").expect("osmund-admiralty");
+    assert_eq!(adm.colors.bg, "#040b1c");
+    assert_eq!(adm.colors.accent, "#c8102e");
+    assert!(!adm.is_light());
+    let dover = cat.get("osmund-dover-chalk").expect("osmund-dover-chalk");
+    assert_eq!(dover.colors.bg, "#f7f5f0");
+    assert_eq!(dover.colors.accent, "#c8102e");
+    assert!(dover.is_light());
     assert_eq!(hex_to_colorref("#3b6dff"), 0x00FF_6D3B);
     assert_eq!(hex_to_dwm_abgr("#3b6dff"), 0xFFFF_6D3B);
     assert_eq!(on_color("#0b0e14"), "#ffffff");

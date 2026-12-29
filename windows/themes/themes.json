@@ -1,6 +1,6 @@
 {
   "default_theme": "obuntu-obsidian",
-  "count": 27,
+  "count": 29,
   "themes": {
     "catppuccin": {
       "id": "catppuccin",
@@ -396,6 +396,42 @@
         "green": "#c8f560",
         "yellow": "#ff9e3b",
         "cyan": "#22d3ee"
+      }
+    },
+    "osmund-admiralty": {
+      "id": "osmund-admiralty",
+      "name": "OSmund Admiralty",
+      "mode": "dark",
+      "colors": {
+        "bg": "#040b1c",
+        "surface": "#06132e",
+        "fg": "#f8fafc",
+        "muted": "#94a3b8",
+        "accent": "#c8102e",
+        "accent2": "#012169",
+        "border": "#1e3e82",
+        "red": "#c8102e",
+        "green": "#22c55e",
+        "yellow": "#d97706",
+        "cyan": "#3b82f6"
+      }
+    },
+    "osmund-dover-chalk": {
+      "id": "osmund-dover-chalk",
+      "name": "OSmund White Cliffs",
+      "mode": "light",
+      "colors": {
+        "bg": "#f7f5f0",
+        "surface": "#efece4",
+        "fg": "#0d1b2a",
+        "muted": "#4b5b6b",
+        "accent": "#c8102e",
+        "accent2": "#012169",
+        "border": "#d8d2c5",
+        "red": "#c8102e",
+        "green": "#2e5e4e",
+        "yellow": "#9a6b20",
+        "cyan": "#2b5f75"
       }
     },
     "ristretto": {
