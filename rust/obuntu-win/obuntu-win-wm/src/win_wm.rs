@@ -27,8 +27,9 @@ use obuntu_win_core::ipc::{
     WM_PIPE_NAME,
 };
 use obuntu_win_core::layout::{
-    detect_edge_snap_zone, find_neighbor, find_neighbor_monitor, solve_aspect_center_rect,
-    solve_snap_zone, Direction, LayoutMode, Rect, WorkspaceManager, WORKSPACE_COUNT,
+    detect_edge_snap_zone, find_neighbor, find_neighbor_monitor, is_nchittest_resize_border,
+    is_window_move_drag, is_window_resize_drag, solve_aspect_center_rect, solve_snap_zone,
+    Direction, LayoutMode, Rect, WorkspaceManager, WORKSPACE_COUNT,
 };
 use obuntu_win_core::theme::{default_state_root, hex_to_colorref, load_active_theme, Theme};
 use obuntu_win_core::wm_config::WmUserConfig;
@@ -82,18 +83,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EndDeferWindowPos, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongW,
-    SetWindowPos, SetWindowsHookExW, ShowWindowAsync, SystemParametersInfoW, TranslateMessage,
-    UnhookWindowsHookEx, WindowFromPoint, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CYSCREEN, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, EVENT_OBJECT_NAMECHANGE, KillTimer, SetTimer, WM_TIMER, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindowAsync, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SM_CYSCREEN,
+    SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, EVENT_OBJECT_NAMECHANGE, KillTimer, SetTimer,
+    WM_TIMER, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const DWMWA_CAPTION_COLOR_VAL: u32 = 35;
@@ -139,6 +142,13 @@ static MOUSE_DRAG_WIN_H: AtomicI32 = AtomicI32::new(0);
 
 // Live mouse-drag Aero Snap preview state (drives SnapOverlay.qml over \\.\pipe\obuntu-qs-ipc)
 static ACTIVE_DRAG_HWND: AtomicU64 = AtomicU64::new(0);
+/// Latched `true` whenever the current `MOVESIZE` session is a border/corner resize rather than a move.
+/// Resizing a window into a screen edge or corner must NEVER trigger Aero Snap previews or snapping.
+static ACTIVE_DRAG_IS_RESIZE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DRAG_START_X: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_DRAG_START_Y: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_DRAG_START_W: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_DRAG_START_H: AtomicI32 = AtomicI32::new(0);
 static ACTIVE_SNAP_ZONE: OnceLock<Mutex<Option<(String, Rect)>>> = OnceLock::new();
 /// Zero-wakeup Condvar signaling the snap preview worker ONLY while a window drag is active.
 static SNAP_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
@@ -1713,8 +1723,62 @@ fn spawn_snap_preview_worker() {
                 }
                 continue;
             }
+            // Never show Aero Snap zones while resizing a window (either detected at MOVESIZESTART
+            // via WM_NCHITTEST or live-detected via anchored-edge geometry growth for custom/Electron/GPUI apps).
+            if ACTIVE_DRAG_IS_RESIZE.load(Ordering::Acquire) {
+                if last_shown.take().is_some() {
+                    if let Some(m) = ACTIVE_SNAP_ZONE.get() {
+                        if let Ok(mut g) = m.lock() {
+                            *g = None;
+                        }
+                    }
+                    let _ = try_qs_ipc("snapPreview", "hide", &[]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
+            let start_rect = Rect::new(
+                ACTIVE_DRAG_START_X.load(Ordering::Acquire),
+                ACTIVE_DRAG_START_Y.load(Ordering::Acquire),
+                ACTIVE_DRAG_START_W.load(Ordering::Acquire),
+                ACTIVE_DRAG_START_H.load(Ordering::Acquire),
+            );
+            let mut cur_win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let drag_hwnd = id_to_hwnd(drag_id);
+            let is_confirmed_move = if start_rect.width > 0
+                && start_rect.height > 0
+                && unsafe { GetWindowRect(drag_hwnd, &mut cur_win_rc) } != 0
+            {
+                let cur_rect = Rect::new(
+                    cur_win_rc.left,
+                    cur_win_rc.top,
+                    cur_win_rc.right - cur_win_rc.left,
+                    cur_win_rc.bottom - cur_win_rc.top,
+                );
+                if is_window_resize_drag(start_rect, cur_rect) {
+                    ACTIVE_DRAG_IS_RESIZE.store(true, Ordering::Release);
+                    if last_shown.take().is_some() {
+                        if let Some(m) = ACTIVE_SNAP_ZONE.get() {
+                            if let Ok(mut g) = m.lock() {
+                                *g = None;
+                            }
+                        }
+                        let _ = try_qs_ipc("snapPreview", "hide", &[]);
+                    }
+                    false
+                } else {
+                    is_window_move_drag(start_rect, cur_rect)
+                }
+            } else {
+                false
+            };
             let mut pt = POINT { x: 0, y: 0 };
-            if unsafe { GetCursorPos(&mut pt) } != 0 {
+            if is_confirmed_move && unsafe { GetCursorPos(&mut pt) } != 0 {
                 let (cfg, gaps_off) = STATE
                     .get()
                     .and_then(|l| l.lock().ok())
@@ -1901,11 +1965,79 @@ unsafe extern "system" fn win_event_cb(
                         *g = None;
                     }
                 }
-                notify_snap_drag(id);
+                let mut start_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut start_rc) != 0 {
+                    ACTIVE_DRAG_START_X.store(start_rc.left, Ordering::Release);
+                    ACTIVE_DRAG_START_Y.store(start_rc.top, Ordering::Release);
+                    ACTIVE_DRAG_START_W
+                        .store((start_rc.right - start_rc.left).max(0), Ordering::Release);
+                    ACTIVE_DRAG_START_H
+                        .store((start_rc.bottom - start_rc.top).max(0), Ordering::Release);
+                } else {
+                    ACTIVE_DRAG_START_W.store(0, Ordering::Release);
+                    ACTIVE_DRAG_START_H.store(0, Ordering::Release);
+                }
+                // Check WM_NCHITTEST at cursor start position: border/corner resizes never snap!
+                let mut is_resize = false;
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    let lparam = ((pt.x as i16 as u16 as usize)
+                        | ((pt.y as i16 as u16 as usize) << 16))
+                        as LPARAM;
+                    let mut hit: usize = 0;
+                    if SendMessageTimeoutW(
+                        hwnd,
+                        WM_NCHITTEST,
+                        0,
+                        lparam,
+                        SMTO_ABORTIFHUNG,
+                        15,
+                        &mut hit,
+                    ) != 0
+                        && is_nchittest_resize_border(hit as isize)
+                    {
+                        is_resize = true;
+                    }
+                }
+                ACTIVE_DRAG_IS_RESIZE.store(is_resize, Ordering::Release);
+                if !is_resize {
+                    notify_snap_drag(id);
+                }
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             notify_snap_drag(0);
+            let mut was_resize = ACTIVE_DRAG_IS_RESIZE.swap(false, Ordering::AcqRel);
+            if !was_resize {
+                let sw = ACTIVE_DRAG_START_W.load(Ordering::Acquire);
+                let sh = ACTIVE_DRAG_START_H.load(Ordering::Acquire);
+                let mut end_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if sw > 0 && sh > 0 && GetWindowRect(hwnd, &mut end_rc) != 0 {
+                    let start_rect = Rect::new(
+                        ACTIVE_DRAG_START_X.load(Ordering::Acquire),
+                        ACTIVE_DRAG_START_Y.load(Ordering::Acquire),
+                        sw,
+                        sh,
+                    );
+                    let end_rect = Rect::new(
+                        end_rc.left,
+                        end_rc.top,
+                        end_rc.right - end_rc.left,
+                        end_rc.bottom - end_rc.top,
+                    );
+                    was_resize = is_window_resize_drag(start_rect, end_rect);
+                }
+            }
             // Force rect re-sync if user moved/resized a tiled window that snapped back
             if let Some(m) = APPLY_CACHE.get() {
                 if let Ok(mut c) = m.lock() {
@@ -1916,7 +2048,7 @@ unsafe extern "system" fn win_event_cb(
                 .get()
                 .and_then(|m| m.lock().ok())
                 .and_then(|mut g| g.take());
-            if let Some((_, snap_rect)) = pending_snap {
+            if let Some((_, snap_rect)) = pending_snap.filter(|_| !was_resize) {
                 if rt.manager.find_window_workspace(id).is_some() {
                     rt.manager.floating.insert(id);
                     let adj = adjust_for_dwm_frame(hwnd, snap_rect);

@@ -1543,7 +1543,10 @@ fn hyprland_parity_pin_snap_silent_move_gaps_and_extended_hotkeys() {
 #[test]
 fn windows_keymap_persistence_multimonitor_snap_and_windowrules_work() {
     use crate::hotkeys::*;
-    use crate::layout::{detect_edge_snap_zone, find_neighbor_monitor, Direction, Rect, WORKSPACE_COUNT};
+    use crate::layout::{
+        detect_edge_snap_zone, find_neighbor_monitor, is_nchittest_resize_border,
+        is_window_move_drag, is_window_resize_drag, Direction, Rect, WORKSPACE_COUNT,
+    };
     use crate::wm_config::{hypr_pattern_matches, parse_hyprland_conf_str, WmUserConfig};
     use std::collections::HashSet;
 
@@ -1558,6 +1561,41 @@ fn windows_keymap_persistence_multimonitor_snap_and_windowrules_work() {
     assert_eq!(detect_edge_snap_zone(10, 30, wa), Some(("top-left", "Top Left")));
     assert_eq!(detect_edge_snap_zone(1910, 1015, wa), Some(("bottom-right", "Bottom Right")));
     assert_eq!(detect_edge_snap_zone(960, 500, wa), None);
+
+    // 2b. Resize vs Move drag classification: resizing must NEVER trigger edge/quarter snap!
+    assert!(is_nchittest_resize_border(10)); // HTLEFT
+    assert!(is_nchittest_resize_border(17)); // HTBOTTOMRIGHT
+    assert!(is_nchittest_resize_border(18)); // HTBORDER
+    assert!(!is_nchittest_resize_border(1)); // HTCLIENT
+    assert!(!is_nchittest_resize_border(2)); // HTCAPTION
+
+    let start = Rect::new(200, 150, 800, 600);
+    // Stationary press at t=0: neither resize nor move yet (no accidental snap flash)
+    assert!(!is_window_resize_drag(start, start));
+    assert!(!is_window_move_drag(start, start));
+    // Pure move (titlebar drag): NOT resize, IS move -> snap zones active
+    let moved = Rect::new(1100, 24, 800, 600);
+    assert!(!is_window_resize_drag(start, moved));
+    assert!(is_window_move_drag(start, moved));
+    // All 8 resize borders & corners: IS resize, NOT move -> snap zones suppressed
+    for resized in [
+        Rect::new(200, 150, 1720, 600), // right border -> screen right edge
+        Rect::new(0, 150, 1000, 600),   // left border -> screen left edge
+        Rect::new(200, 24, 800, 726),   // top border -> screen top edge
+        Rect::new(200, 150, 800, 874),  // bottom border -> screen bottom edge
+        Rect::new(0, 24, 1000, 726),    // top-left corner -> quarter zone
+        Rect::new(200, 24, 1720, 726),  // top-right corner -> quarter zone
+        Rect::new(0, 150, 1000, 874),   // bottom-left corner -> quarter zone
+        Rect::new(200, 150, 1720, 874), // bottom-right corner -> quarter zone
+    ] {
+        assert!(is_window_resize_drag(start, resized), "expected resize for {resized:?}");
+        assert!(!is_window_move_drag(start, resized), "must not snap on resize {resized:?}");
+    }
+    // Maximized window dragged off top edge (un-maximizes & follows cursor): IS move, NOT resize
+    let max_start = Rect::new(0, 24, 1920, 1000);
+    let max_dragged = Rect::new(360, 80, 1100, 700);
+    assert!(!is_window_resize_drag(max_start, max_dragged));
+    assert!(is_window_move_drag(max_start, max_dragged));
 
     // 3. Multi-monitor neighbor lookup
     let mons = [

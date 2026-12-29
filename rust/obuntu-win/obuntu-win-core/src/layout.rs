@@ -270,6 +270,47 @@ pub fn detect_edge_snap_zone(
     None
 }
 
+/// Returns `true` if a Win32 `WM_NCHITTEST` hit-test code corresponds to a window resize border
+/// (`HTLEFT = 10` through `HTBOTTOMRIGHT = 17`, or `HTBORDER = 18`).
+pub fn is_nchittest_resize_border(hit: isize) -> bool {
+    (10..=18).contains(&hit)
+}
+
+/// Classifies whether an active `MOVESIZE` drag is a **resize** (vs a **move**), given the
+/// window's rect at `EVENT_SYSTEM_MOVESIZESTART` and its current rect.
+///
+/// Resizing from any of the 8 borders or corners changes width and/or height while keeping at
+/// least one horizontal edge (`left` or `right`) AND at least one vertical edge (`top` or
+/// `bottom`) anchored to the starting rect (within 2px tolerance).
+///
+/// Pure window moves keep `(width, height)` unchanged, and dragging a maximized window off the
+/// top edge repositions the restored window under the cursor without opposite-corner anchoring.
+pub fn is_window_resize_drag(start: Rect, current: Rect) -> bool {
+    let dw = (current.width - start.width).abs();
+    let dh = (current.height - start.height).abs();
+    if dw <= 2 && dh <= 2 {
+        return false;
+    }
+    let start_right = start.x + start.width;
+    let start_bottom = start.y + start.height;
+    let cur_right = current.x + current.width;
+    let cur_bottom = current.y + current.height;
+
+    let h_anchored = (current.x - start.x).abs() <= 2 || (cur_right - start_right).abs() <= 2;
+    let v_anchored = (current.y - start.y).abs() <= 2 || (cur_bottom - start_bottom).abs() <= 2;
+    h_anchored && v_anchored
+}
+
+/// Returns `true` when the window has genuinely translated as a **move** drag (not a resize and
+/// not a stationary border press at `t = 0`), so edge/quarter Aero Snap previews only engage on
+/// intentional window moves.
+pub fn is_window_move_drag(start: Rect, current: Rect) -> bool {
+    if is_window_resize_drag(start, current) {
+        return false;
+    }
+    (current.x - start.x).abs() > 2 || (current.y - start.y).abs() > 2
+}
+
 /// Finds the nearest monitor index in `dir` from `current_idx` among monitor rectangles.
 pub fn find_neighbor_monitor(monitors: &[Rect], current_idx: usize, dir: Direction) -> Option<usize> {
     let cur = monitors.get(current_idx)?;
