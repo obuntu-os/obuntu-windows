@@ -415,13 +415,99 @@ fn ai_control_policy_mcp_schemas_and_windows_ai_purge_guards_hold() {
         caption: "Click: Settings".into(),
         last_cursor_x: Some(500),
         last_cursor_y: Some(300),
+        session_armed_unix: Some(100),
         updated_unix: 100,
     };
+    assert_eq!(inst_pol.takeover_grace_ms, crate::ai_control::DEFAULT_TAKEOVER_GRACE_MS);
+    // Active burst within 30s does NOT re-trigger countdown; idle >30s DOES re-arm!
+    assert!(!crate::ai_control::needs_takeover_grace_countdown(&inst_pol, &ctrl, 110));
+    assert!(crate::ai_control::needs_takeover_grace_countdown(&inst_pol, &ctrl, 135));
+
+    // Legacy policy.json without `takeover_grace_ms` defaults safely to 2500ms
+    let legacy_json = r#"{"enabled":true,"allow_mcp_control":true,"allow_clipboard_read":false,"mouse_yank_override":true,"require_confirm_sensitive":true,"default_provider":"auto"}"#;
+    let legacy_pol: AiPolicy = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_pol.takeover_grace_ms, 2500);
+    assert_eq!(legacy_pol.effective_takeover_grace_ms(), 2500);
+
+    // Explicit 0 disables countdown; >10000 clamps to 10000
+    let mut zero_pol = inst_pol.clone();
+    zero_pol.takeover_grace_ms = 0;
+    assert!(!crate::ai_control::needs_takeover_grace_countdown(&zero_pol, &ctrl, 999));
+    let mut huge_pol = inst_pol.clone();
+    huge_pol.takeover_grace_ms = 99_999;
+    assert_eq!(huge_pol.effective_takeover_grace_ms(), 10_000);
+
+    // Countdown loop: normal uninterrupted completion emits ticks & completes
+    let mut ticks = Vec::new();
+    let res_ok = crate::ai_control::run_takeover_countdown_loop(
+        2500,
+        100,
+        || false,
+        || false,
+        || false,
+        || false,
+        |rem| ticks.push(crate::ai_control::format_takeover_countdown_caption(rem)),
+        |_| {},
+    );
+    assert_eq!(res_ok, crate::ai_control::GraceCountdownOutcome::Completed);
+    assert!(ticks.len() >= 8);
+    assert!(ticks[0].contains("3s"));
+    assert!(ticks.last().unwrap().contains("1s"));
+
+    // Countdown loop: mouse movement mid-countdown cancels IMMEDIATELY before input
+    let mut poll_n = 0u32;
+    let res_mouse = crate::ai_control::run_takeover_countdown_loop(
+        2500,
+        100,
+        || false,
+        || false,
+        || {
+            poll_n += 1;
+            poll_n >= 4
+        },
+        || false,
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(res_mouse, crate::ai_control::GraceCountdownOutcome::CancelledByMouse);
+    assert_eq!(poll_n, 4);
+
+    // Countdown loop: [Stop] / control.json abort cancels IMMEDIATELY
+    let res_stop = crate::ai_control::run_takeover_countdown_loop(
+        2500,
+        100,
+        || false,
+        || true,
+        || false,
+        || false,
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(res_stop, crate::ai_control::GraceCountdownOutcome::CancelledByStop);
+
+    // Countdown loop: Esc×2 cancels IMMEDIATELY
+    let mut esc_n = 0u32;
+    let res_esc = crate::ai_control::run_takeover_countdown_loop(
+        2500,
+        100,
+        || false,
+        || false,
+        || false,
+        || {
+            esc_n += 1;
+            esc_n >= 3
+        },
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(res_esc, crate::ai_control::GraceCountdownOutcome::CancelledByEsc);
+
     crate::ai_control::apply_mouse_yank_takeover(&mut ctrl, 101);
     assert!(ctrl.aborted);
     assert!(ctrl.paused);
     assert!(ctrl.last_cursor_x.is_none());
     assert!(ctrl.last_cursor_y.is_none());
+    assert!(ctrl.session_armed_unix.is_none());
 
     crate::ai_control::apply_computer_stop(&mut ctrl, true, 102);
     assert!(ctrl.owner.is_none());
@@ -429,12 +515,16 @@ fn ai_control_policy_mcp_schemas_and_windows_ai_purge_guards_hold() {
     assert!(!ctrl.paused);
     assert!(ctrl.aborted);
     assert!(ctrl.last_cursor_x.is_none());
+    assert!(ctrl.session_armed_unix.is_none());
 
     crate::ai_control::apply_user_resume_or_handback(&mut ctrl, 103);
     assert!(!ctrl.aborted);
     assert!(!ctrl.paused);
     assert!(ctrl.last_cursor_x.is_none());
     assert!(ctrl.last_cursor_y.is_none());
+    assert!(ctrl.session_armed_unix.is_none());
+    // After resume/handback, next session MUST run a fresh countdown!
+    assert!(crate::ai_control::needs_takeover_grace_countdown(&inst_pol, &ctrl, 104));
 
     let idle_hud = crate::ai_control::build_idle_computer_hud_json(103);
     assert_eq!(idle_hud["active"], false);

@@ -9,10 +9,12 @@ use crate::win_ops::{
 use obuntu_win_core::ai_control::{
     append_audit_entry, apply_computer_stop, apply_mouse_yank_takeover,
     apply_user_resume_or_handback, build_idle_computer_hud_json, default_ai_dir,
-    default_installed_ai_policy, detect_sensitive_action, load_ai_policy, load_control_state,
-    mcp_tools_list, merge_codex_toml_mcp_config, merge_mcp_json_config, now_unix,
-    render_mcp_client_config, save_ai_policy, save_control_state, AiControlState, AiPolicy,
-    MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES, WINDOWS_AI_POLICIES, WINDOWS_AI_PROCESSES,
+    default_installed_ai_policy, detect_sensitive_action, format_takeover_countdown_caption,
+    load_ai_policy, load_control_state, mcp_tools_list, merge_codex_toml_mcp_config,
+    merge_mcp_json_config, needs_takeover_grace_countdown, now_unix, render_mcp_client_config,
+    run_takeover_countdown_loop, save_ai_policy, save_control_state, AiControlState, AiPolicy,
+    GraceCountdownOutcome, MAX_TAKEOVER_GRACE_MS, MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES,
+    WINDOWS_AI_POLICIES, WINDOWS_AI_PROCESSES,
 };
 use obuntu_win_core::browsers::resolve_preferred_browser;
 use obuntu_win_core::ipc::{WmCommand, WmResponse};
@@ -36,10 +38,11 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_MENU,
+    VK_RETURN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -599,10 +602,108 @@ fn check_control_gate(owner: &str, caption: &str, from_mcp: bool) -> Result<AiCo
         }
     }
 
+    // Core pre-takeover grace countdown: before the FIRST input action of a new session
+    // (or after idle >30s / computer_stop / human handback), show the live HUD border +
+    // countdown pill and poll mouse movement, Esc×2, [Stop], and lock screen before injecting input.
+    let now = now_unix();
+    if needs_takeover_grace_countdown(&policy, &st, now) {
+        let grace_ms = policy.effective_takeover_grace_ms();
+        let mut anchor_pt = POINT { x: 0, y: 0 };
+        let have_anchor = unsafe { GetCursorPos(&mut anchor_pt) } != 0;
+        let mut esc_was_down = unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 };
+        let mut esc_presses = 0u8;
+
+        // Publish initial active owner so [Stop] button / Esc hook know a session is starting
+        st.owner = Some(owner.to_string());
+        st.pid = Some(std::process::id());
+        st.updated_unix = now;
+        let _ = save_control_state(&ai_dir, &st);
+
+        let outcome = run_takeover_countdown_loop(
+            grace_ms,
+            100,
+            is_workstation_locked,
+            || {
+                let cur = load_control_state(&ai_dir);
+                cur.aborted || cur.paused
+            },
+            || {
+                if !policy.mouse_yank_override || !have_anchor {
+                    return false;
+                }
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    let dx = (pt.x - anchor_pt.x).abs();
+                    let dy = (pt.y - anchor_pt.y).abs();
+                    dx + dy > 45
+                } else {
+                    false
+                }
+            },
+            || {
+                let down = unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 };
+                if down && !esc_was_down {
+                    esc_presses = esc_presses.saturating_add(1);
+                }
+                esc_was_down = down;
+                esc_presses >= 2
+            },
+            |rem_ms| {
+                let msg = format_takeover_countdown_caption(rem_ms);
+                write_computer_hud(true, "active", &msg, 0, None, "", "");
+            },
+            |dt_ms| std::thread::sleep(Duration::from_millis(dt_ms)),
+        );
+
+        match outcome {
+            GraceCountdownOutcome::Completed => {}
+            GraceCountdownOutcome::CancelledByLock => {
+                apply_computer_stop(&mut st, false, now_unix());
+                let _ = save_control_state(&ai_dir, &st);
+                write_computer_hud_idle();
+                append_audit_entry(&ai_dir, "takeover_countdown", "cancelled_lock", caption);
+                return Err("PAUSED: screen locked — cancelled during takeover countdown".into());
+            }
+            GraceCountdownOutcome::CancelledByMouse => {
+                apply_mouse_yank_takeover(&mut st, now_unix());
+                let _ = save_control_state(&ai_dir, &st);
+                write_computer_hud_idle();
+                let _ = crate::win_ops::send_local_notification(
+                    "Obuntu Computer Use",
+                    "Cancelled during countdown — you have full control.",
+                    obuntu_win_core::subsystems::NotifyUrgency::Normal,
+                );
+                append_audit_entry(&ai_dir, "takeover_countdown", "cancelled_mouse", caption);
+                return Err("ABORTED: cancelled by human during takeover countdown (mouse moved)".into());
+            }
+            GraceCountdownOutcome::CancelledByEsc => {
+                apply_computer_stop(&mut st, true, now_unix());
+                let _ = save_control_state(&ai_dir, &st);
+                write_computer_hud_idle();
+                let _ = crate::win_ops::send_local_notification(
+                    "Obuntu Computer Use",
+                    "Cancelled via Esc×2 — you have full control.",
+                    obuntu_win_core::subsystems::NotifyUrgency::Normal,
+                );
+                append_audit_entry(&ai_dir, "takeover_countdown", "cancelled_esc", caption);
+                return Err("ABORTED: cancelled by human during takeover countdown (Esc×2)".into());
+            }
+            GraceCountdownOutcome::CancelledByStop => {
+                apply_computer_stop(&mut st, true, now_unix());
+                let _ = save_control_state(&ai_dir, &st);
+                write_computer_hud_idle();
+                append_audit_entry(&ai_dir, "takeover_countdown", "cancelled_stop", caption);
+                return Err("ABORTED: cancelled by human during takeover countdown".into());
+            }
+        }
+    }
+
+    let armed_now = now_unix();
     st.owner = Some(owner.to_string());
     st.pid = Some(std::process::id());
     st.caption = caption.chars().take(48).collect();
-    st.updated_unix = now_unix();
+    st.session_armed_unix = Some(armed_now);
+    st.updated_unix = armed_now;
     let _ = save_control_state(&ai_dir, &st);
     if from_mcp {
         let step = MCP_COMPUTER_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1996,6 +2097,7 @@ pub fn ai_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), Strin
                 println!("  MCP Computer Tools: {}", if inv.policy.allow_mcp_control { "ENABLED" } else { "disabled (read-only MCP active)" });
                 println!("  Clipboard Read:     {}", if inv.policy.allow_clipboard_read { "allowed" } else { "blocked (privacy shield)" });
                 println!("  Mouse Yank Guard:   {}", if inv.policy.mouse_yank_override { "ON" } else { "off" });
+                println!("  Takeover Grace:     {} ms", inv.policy.effective_takeover_grace_ms());
                 println!("  Active Owner:       {:?} (paused={}, aborted={})", inv.control.owner, inv.control.paused, inv.control.aborted);
                 println!("  Local/CLI Engines:  {:?}", inv.providers_detected);
                 println!("  Ollama Models:      {:?}", inv.ollama_models);
@@ -2065,12 +2167,26 @@ pub fn ai_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), Strin
             println!("[ai] Emergency stop triggered — human has full control.");
             Ok(())
         }
+        "grace" => {
+            let raw = args
+                .get(2)
+                .ok_or("usage: obuntu-win ai grace <ms>  (0..=10000, default 2500)")?;
+            let ms: u64 = raw
+                .parse()
+                .map_err(|_| format!("invalid grace duration '{raw}' (expected integer 0..={MAX_TAKEOVER_GRACE_MS})"))?;
+            let clamped = ms.min(MAX_TAKEOVER_GRACE_MS);
+            let mut pol = load_ai_policy(&ai_dir);
+            pol.takeover_grace_ms = clamped;
+            save_ai_policy(&ai_dir, &pol)?;
+            println!("[ai] Pre-takeover grace countdown set to {clamped} ms.");
+            Ok(())
+        }
         "purge-windows-ai" => purge_windows_builtin_ai(dry_run),
         "diagnose" => {
             let ask_ai = args.iter().any(|a| a == "--ask");
             run_ai_diagnose(ask_ai, as_json)
         }
-        _ => Err("usage: obuntu-win ai status|models|enable [--mcp]|disable|pause|resume|stop|purge-windows-ai|diagnose [--ask]".into()),
+        _ => Err("usage: obuntu-win ai status|models|enable [--mcp]|disable|pause|resume|stop|grace <ms>|purge-windows-ai|diagnose [--ask]".into()),
     }
 }
 

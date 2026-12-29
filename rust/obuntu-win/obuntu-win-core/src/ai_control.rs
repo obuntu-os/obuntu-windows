@@ -19,6 +19,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const DEFAULT_TAKEOVER_GRACE_MS: u64 = 2500;
+pub const MAX_TAKEOVER_GRACE_MS: u64 = 10_000;
+pub const SESSION_IDLE_REARM_SECS: u64 = 30;
+
+fn default_takeover_grace_ms() -> u64 {
+    DEFAULT_TAKEOVER_GRACE_MS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiPolicy {
@@ -27,7 +34,16 @@ pub struct AiPolicy {
     pub allow_clipboard_read: bool,
     pub mouse_yank_override: bool,
     pub require_confirm_sensitive: bool,
+    #[serde(default = "default_takeover_grace_ms")]
+    pub takeover_grace_ms: u64,
     pub default_provider: String,
+}
+
+impl AiPolicy {
+    /// Clamps `takeover_grace_ms` to the safe `0..=10_000` ms range (`0` only if explicitly set).
+    pub fn effective_takeover_grace_ms(&self) -> u64 {
+        self.takeover_grace_ms.min(MAX_TAKEOVER_GRACE_MS)
+    }
 }
 
 impl Default for AiPolicy {
@@ -38,6 +54,7 @@ impl Default for AiPolicy {
             allow_clipboard_read: false,
             mouse_yank_override: true,
             require_confirm_sensitive: true,
+            takeover_grace_ms: DEFAULT_TAKEOVER_GRACE_MS,
             default_provider: "auto".into(),
         }
     }
@@ -46,7 +63,7 @@ impl Default for AiPolicy {
 /// Out-of-the-box AI Computer Control policy initialized once on Windows install /
 /// `obuntu-win mcp register` (only when `policy.json` does not exist yet so user overrides
 /// are never clobbered). Keeps clipboard privacy shield, mouse-yank override, lock-screen
-/// guard, and sensitive-action confirmation 100% ON.
+/// guard, pre-takeover grace countdown (2.5s), and sensitive-action confirmation 100% ON.
 pub fn default_installed_ai_policy() -> AiPolicy {
     AiPolicy {
         enabled: true,
@@ -54,6 +71,7 @@ pub fn default_installed_ai_policy() -> AiPolicy {
         allow_clipboard_read: false,
         mouse_yank_override: true,
         require_confirm_sensitive: true,
+        takeover_grace_ms: DEFAULT_TAKEOVER_GRACE_MS,
         default_provider: "auto".into(),
     }
 }
@@ -67,6 +85,8 @@ pub struct AiControlState {
     pub caption: String,
     pub last_cursor_x: Option<i32>,
     pub last_cursor_y: Option<i32>,
+    #[serde(default)]
+    pub session_armed_unix: Option<u64>,
     pub updated_unix: u64,
 }
 
@@ -273,28 +293,31 @@ pub fn save_control_state(ai_dir: &Path, state: &AiControlState) -> Result<(), S
 }
 
 /// Applies physical mouse-yank takeover cleanly: pauses & aborts the active AI session and
-/// clears stale cursor coordinates so a subsequent user resume/handback won't immediately re-trip.
+/// clears stale cursor coordinates & armed session marker so the next session runs a fresh countdown.
 pub fn apply_mouse_yank_takeover(state: &mut AiControlState, now: u64) {
     state.aborted = true;
     state.paused = true;
     state.last_cursor_x = None;
     state.last_cursor_y = None;
+    state.session_armed_unix = None;
     state.caption = "Human mouse takeover detected".into();
     state.updated_unix = now;
 }
 
-/// Applies user Resume / Handback cleanly: clears `paused`, `aborted`, and stale cursor coordinates
-/// so the user can hand control back without triggering another spurious mouse-yank abort.
+/// Applies user Resume / Handback cleanly: clears `paused`, `aborted`, stale cursor coordinates,
+/// and disarms the session so the next takeover gives the user a fresh notice countdown.
 pub fn apply_user_resume_or_handback(state: &mut AiControlState, now: u64) {
     state.paused = false;
     state.aborted = false;
     state.last_cursor_x = None;
     state.last_cursor_y = None;
+    state.session_armed_unix = None;
     state.caption.clear();
     state.updated_unix = now;
 }
 
-/// Applies `computer_stop(owner_abort)` cleanly: releases ownership and clears stale cursor/pause state.
+/// Applies `computer_stop(owner_abort)` cleanly: releases ownership and disarms the session
+/// so the next Computer Use session always runs the pre-takeover grace countdown again.
 pub fn apply_computer_stop(state: &mut AiControlState, owner_abort: bool, now: u64) {
     state.owner = None;
     state.pid = None;
@@ -303,7 +326,108 @@ pub fn apply_computer_stop(state: &mut AiControlState, owner_abort: bool, now: u
     state.caption.clear();
     state.last_cursor_x = None;
     state.last_cursor_y = None;
+    state.session_armed_unix = None;
     state.updated_unix = now;
+}
+
+/// Returns `true` when the core Computer Use gate MUST run the pre-takeover grace countdown
+/// before injecting any input (fresh session, after `computer_stop`, after human handback, or
+/// after sitting idle for > `SESSION_IDLE_REARM_SECS`).
+pub fn needs_takeover_grace_countdown(policy: &AiPolicy, state: &AiControlState, now: u64) -> bool {
+    if policy.effective_takeover_grace_ms() == 0 {
+        return false;
+    }
+    let Some(armed_ts) = state.session_armed_unix else {
+        return true;
+    };
+    if state.owner.is_none() {
+        return true;
+    }
+    now.saturating_sub(armed_ts) > SESSION_IDLE_REARM_SECS
+}
+
+/// Formats the live HUD pill countdown caption shown during the pre-takeover grace window.
+pub fn format_takeover_countdown_caption(remaining_ms: u64) -> String {
+    let secs = ((remaining_ms.saturating_add(999)) / 1000).max(1);
+    format!("AI starting in {secs}s — Move mouse or Esc×2 to cancel")
+}
+
+/// Outcome of the core pre-takeover grace countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraceCountdownOutcome {
+    Completed,
+    CancelledByMouse,
+    CancelledByEsc,
+    CancelledByStop,
+    CancelledByLock,
+}
+
+/// Pure, deterministic core pre-takeover grace countdown loop (100% unit-testable).
+/// Polls cancel signals every `step_ms` (e.g. 100ms), invokes `on_tick(remaining_ms)` when the
+/// displayed countdown changes or every ~250ms, and aborts IMMEDIATELY before any input if the
+/// human moves the mouse, presses `Esc×2`, clicks `[Stop]`, or locks the screen.
+pub fn run_takeover_countdown_loop<FLock, FStop, FMouse, FEsc, FTick, FSleep>(
+    grace_ms: u64,
+    step_ms: u64,
+    mut is_locked: FLock,
+    mut is_stopped: FStop,
+    mut is_mouse_yanked: FMouse,
+    mut is_double_esc: FEsc,
+    mut on_tick: FTick,
+    mut sleep_step: FSleep,
+) -> GraceCountdownOutcome
+where
+    FLock: FnMut() -> bool,
+    FStop: FnMut() -> bool,
+    FMouse: FnMut() -> bool,
+    FEsc: FnMut() -> bool,
+    FTick: FnMut(u64),
+    FSleep: FnMut(u64),
+{
+    if grace_ms == 0 {
+        return GraceCountdownOutcome::Completed;
+    }
+    let step = step_ms.clamp(25, 250);
+    let mut elapsed = 0u64;
+    let mut last_hud_elapsed: Option<u64> = None;
+
+    while elapsed < grace_ms {
+        let remaining = grace_ms.saturating_sub(elapsed);
+        if last_hud_elapsed.map_or(true, |prev| elapsed.saturating_sub(prev) >= 250) {
+            on_tick(remaining);
+            last_hud_elapsed = Some(elapsed);
+        }
+        if is_locked() {
+            return GraceCountdownOutcome::CancelledByLock;
+        }
+        if is_stopped() {
+            return GraceCountdownOutcome::CancelledByStop;
+        }
+        if is_mouse_yanked() {
+            return GraceCountdownOutcome::CancelledByMouse;
+        }
+        if is_double_esc() {
+            return GraceCountdownOutcome::CancelledByEsc;
+        }
+        let dt = step.min(remaining);
+        sleep_step(dt);
+        elapsed = elapsed.saturating_add(dt);
+    }
+
+    // Final cancel check right before handing off to input injection
+    if is_locked() {
+        return GraceCountdownOutcome::CancelledByLock;
+    }
+    if is_stopped() {
+        return GraceCountdownOutcome::CancelledByStop;
+    }
+    if is_mouse_yanked() {
+        return GraceCountdownOutcome::CancelledByMouse;
+    }
+    if is_double_esc() {
+        return GraceCountdownOutcome::CancelledByEsc;
+    }
+    GraceCountdownOutcome::Completed
 }
 
 /// Builds a clean idle `hud.json` payload so `ComputerOverlay.qml` (`isVisible: status !== "idle" ...`)
