@@ -76,6 +76,7 @@ USAGE:
   obuntu-win apt update|search [q]|list|install <pkg|file.deb>|remove <pkg>
   obuntu-win linux status|enable|undo|disable|install-shims|remove-shims|purge-wsl|cmd <name> [--keep-packages] [--dry-run] [--json]
   obuntu-win browser list|auto|pick|set <id>|purge-edge [--force] [--no-install] [--dry-run]
+  obuntu-win terminal status|set <auto|ghostty|noctty|ghostwin|wt|pwsh>|install ghostty|uninstall ghostty [--json]
   obuntu-win doctor [--fix] [--json]
   obuntu-win open <path-or-url>
   obuntu-win shell status|replace|overlay|restore [--kill-waste] [--dry-run]
@@ -1034,6 +1035,20 @@ fn main() {
                     "[linux-dry-run] purge-replaced covers {} replacement groups (include_capabilities={include_caps})",
                     REPLACED_COMPONENTS.len()
                 );
+            }
+        }
+        "terminal" => {
+            #[cfg(windows)]
+            {
+                if let Err(e) = win_qml_bridge::handle_terminal_cli(&args[1..], as_json) {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let sub = args.get(1).map(String::as_str).unwrap_or("status");
+                println!("[linux-dry-run] obuntu-win terminal {sub} (optional Ghostty/Noctty/GhostWin + Windows Terminal)");
             }
         }
         "browser" => {

@@ -3297,6 +3297,25 @@ pub fn apply_theme(theme_id: &str, dry_run: bool) -> Result<Theme, String> {
         .ok()
         .map(|a| PathBuf::from(a).join("flea"));
     theme.write_state_files(&cur_dir, flea_dir.as_deref())?;
+    // Sync optional Ghostty / Noctty / GhostWin theme if user installed or configured it
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let gdir = PathBuf::from(appdata).join("ghostty");
+        let wants_ghostty = gdir.exists()
+            || crate::win_qml_bridge::find_ghostty_exe().is_some()
+            || matches!(
+                crate::win_qml_bridge::preferred_terminal_mode().as_str(),
+                "ghostty" | "noctty" | "ghostwin"
+            );
+        if wants_ghostty {
+            let _ = theme.sync_ghostty_dir(&gdir);
+            if let Ok(home) = std::env::var("USERPROFILE") {
+                let xdg_gdir = PathBuf::from(home).join(".config").join("ghostty");
+                if xdg_gdir.exists() {
+                    let _ = theme.sync_ghostty_dir(&xdg_gdir);
+                }
+            }
+        }
+    }
     install_obuntu_wallpapers_and_fonts(&theme.id, false, false, false);
 
     let light_val: u32 = if theme.is_light() { 1 } else { 0 };

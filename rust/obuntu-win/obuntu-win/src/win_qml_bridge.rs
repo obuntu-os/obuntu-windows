@@ -231,10 +231,10 @@ fn quote_win_arg(arg: &str) -> String {
     }
 }
 
-fn shell_execute_open(exe: &str, params: &str) -> bool {
+fn shell_execute_verb(verb: &str, exe: &str, params: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let op: Vec<u16> = std::ffi::OsStr::new("open")
+    let op: Vec<u16> = std::ffi::OsStr::new(verb)
         .encode_wide()
         .chain(Some(0))
         .collect();
@@ -262,6 +262,208 @@ fn shell_execute_open(exe: &str, params: &str) -> bool {
         )
     };
     (res as isize) > 32
+}
+
+fn terminal_pref_path() -> std::path::PathBuf {
+    obuntu_win_core::theme::default_state_root()
+        .join("current")
+        .join("terminal.txt")
+}
+
+pub fn preferred_terminal_mode() -> String {
+    std::fs::read_to_string(terminal_pref_path())
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".into())
+}
+
+/// Locates an optional Ghostty-compatible native Windows terminal (`ghostty.exe`,
+/// `noctty.exe` [AmanThanvi.noctty], or `ghostwin.exe`).
+pub fn find_ghostty_exe() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let prog_files = std::env::var("ProgramFiles").unwrap_or_default();
+    let sys_bin = obuntu_win_core::theme::default_bin_dir();
+    let local_bin = obuntu_win_core::theme::default_state_root().join("bin");
+
+    for dir in [sys_bin, local_bin] {
+        for name in ["ghostty.exe", "noctty.exe", "ghostwin.exe"] {
+            candidates.push(dir.join(name));
+        }
+    }
+    if !local_app.is_empty() {
+        let la = std::path::PathBuf::from(&local_app);
+        candidates.push(la.join("Microsoft").join("WindowsApps").join("ghostty.exe"));
+        candidates.push(la.join("Microsoft").join("WindowsApps").join("noctty.exe"));
+        candidates.push(la.join("Programs").join("Noctty").join("noctty.exe"));
+        candidates.push(la.join("Programs").join("Ghostty").join("ghostty.exe"));
+        candidates.push(la.join("Programs").join("GhostWin").join("ghostwin.exe"));
+        candidates.push(la.join("Noctty").join("noctty.exe"));
+        candidates.push(la.join("GhostWin").join("ghostwin.exe"));
+    }
+    if !prog_files.is_empty() {
+        let pf = std::path::PathBuf::from(&prog_files);
+        candidates.push(pf.join("Ghostty").join("ghostty.exe"));
+        candidates.push(pf.join("Noctty").join("noctty.exe"));
+        candidates.push(pf.join("GhostWin").join("ghostwin.exe"));
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in ["ghostty.exe", "noctty.exe", "ghostwin.exe"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_wt_exe() -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|l| {
+            std::path::PathBuf::from(l)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("wt.exe")
+        })
+        .filter(|p| p.exists())
+}
+
+pub fn handle_terminal_cli(args: &[String], as_json: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            let pref = preferred_terminal_mode();
+            let ghostty = find_ghostty_exe();
+            let wt = find_wt_exe();
+            let active = match pref.as_str() {
+                "ghostty" | "noctty" | "ghostwin" if ghostty.is_some() => "ghostty",
+                "pwsh" => "pwsh",
+                _ if wt.is_some() => "wt",
+                _ if ghostty.is_some() => "ghostty",
+                _ => "powershell",
+            };
+            let ghostty_cfg = std::env::var("APPDATA")
+                .ok()
+                .map(|a| std::path::PathBuf::from(a).join("ghostty").join("config"));
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "preferred": pref,
+                        "active": active,
+                        "ghostty_installed": ghostty.is_some(),
+                        "ghostty_path": ghostty.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "wt_installed": wt.is_some(),
+                        "wt_path": wt.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "ghostty_config": ghostty_cfg.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("=== Obuntu for Windows — Terminal ===");
+                println!("  Preferred: {}", pref);
+                println!("  Active:    {}", active);
+                println!(
+                    "  Ghostty:   {}",
+                    ghostty
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "not installed (optional: `obuntu-win terminal install ghostty`)".into())
+                );
+                println!(
+                    "  WinTerm:   {}",
+                    wt.as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "wt.exe (PATH)".into())
+                );
+            }
+            Ok(())
+        }
+        "set" => {
+            let choice = args
+                .get(1)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "auto".into());
+            match choice.as_str() {
+                "auto" | "wt" | "ghostty" | "noctty" | "ghostwin" | "pwsh" => {}
+                other => {
+                    return Err(format!(
+                        "unknown terminal '{other}' (expected: auto | ghostty | noctty | ghostwin | wt | pwsh)"
+                    ));
+                }
+            }
+            let p = terminal_pref_path();
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&p, format!("{choice}\n"))
+                .map_err(|e| format!("write {}: {e}", p.display()))?;
+            if matches!(choice.as_str(), "ghostty" | "noctty" | "ghostwin") {
+                let cur_dir = obuntu_win_core::theme::default_state_root().join("current");
+                let theme = obuntu_win_core::theme::load_active_theme(Some(&cur_dir));
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let _ = theme.sync_ghostty_dir(&std::path::PathBuf::from(appdata).join("ghostty"));
+                }
+                if find_ghostty_exe().is_none() {
+                    println!("[terminal] Preference saved as '{choice}', but no Ghostty/Noctty binary was detected yet.");
+                    println!("[terminal] Install optional Noctty (native libghostty-vt for Windows): obuntu-win terminal install ghostty");
+                    return Ok(());
+                }
+            }
+            println!("[terminal] Default Obuntu terminal set to '{choice}'.");
+            Ok(())
+        }
+        "install" => {
+            let target = args
+                .get(1)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "ghostty".into());
+            if !matches!(target.as_str(), "ghostty" | "noctty") {
+                return Err(format!(
+                    "unsupported optional terminal '{target}' (use: obuntu-win terminal install ghostty)"
+                ));
+            }
+            println!("[terminal] Installing optional Ghostty-compatible terminal (Noctty / libghostty-vt) via winget...");
+            let st = Command::new("winget.exe")
+                .args([
+                    "install",
+                    "--id",
+                    "AmanThanvi.noctty",
+                    "-e",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                ])
+                .status()
+                .map_err(|e| format!("failed to launch winget.exe: {e}"))?;
+            if !st.success() {
+                return Err(format!(
+                    "winget install AmanThanvi.noctty exited with code {:?}",
+                    st.code()
+                ));
+            }
+            let _ = handle_terminal_cli(&["set".into(), "ghostty".into()], false);
+            Ok(())
+        }
+        "uninstall" | "remove" => {
+            let _ = handle_terminal_cli(&["set".into(), "wt".into()], false);
+            let _ = Command::new("winget.exe")
+                .args(["uninstall", "--id", "AmanThanvi.noctty", "--silent"])
+                .status();
+            println!("[terminal] Reverted default terminal to Windows Terminal (`wt`).");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown terminal subcommand '{other}' (expected: status | set | install | uninstall)"
+        )),
+    }
 }
 
 fn try_qs_ipc(target: &str, func: &str, args: &[&str]) -> bool {
@@ -442,9 +644,27 @@ fn rescue_and_focus_running_browser(target_exe: &str) -> bool {
 }
 
 fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
-    let app = args.first().map(String::as_str).unwrap_or("");
+    let mut admin = false;
+    let mut rest: Vec<String> = Vec::new();
+    for a in args {
+        if rest.is_empty() && (a == "--admin" || a == "--runas") {
+            admin = true;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let app = rest.first().map(String::as_str).unwrap_or("");
     match app.to_ascii_lowercase().as_str() {
         "monitor" => {
+            if admin {
+                let sys_bin = obuntu_win_core::theme::default_bin_dir();
+                let btop = sys_bin.join("btop4win.exe");
+                if btop.is_file() && shell_execute_verb("runas", &btop.to_string_lossy(), "") {
+                    return Ok(());
+                }
+                let _ = shell_execute_verb("runas", "Taskmgr.exe", "");
+                return Ok(());
+            }
             if spawn_gui_detached(std::path::Path::new("btop4win.exe"), &[]) {
                 return Ok(());
             }
@@ -454,13 +674,17 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--perf"]);
             Ok(())
         }
-        "terminal" | "kitty" | "foot" | "alacritty" => {
+        "terminal" | "ghostty" | "noctty" | "ghostwin" | "kitty" | "foot" | "alacritty" => {
             // Check for embedded tool commands like `obuntu-launch terminal --float btop` or `nvim`
             let mut inner: Vec<&str> = Vec::new();
             let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
+            while i < rest.len() {
+                match rest[i].as_str() {
                     "--float" | "--" => i += 1,
+                    "--admin" | "--runas" => {
+                        admin = true;
+                        i += 1;
+                    }
                     "--title" => i += 2,
                     other => {
                         inner.push(other);
@@ -468,11 +692,19 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            let verb = if admin { "runas" } else { "open" };
             if inner.first().copied() == Some("btop") {
-                if spawn_gui_detached(std::path::Path::new("btop4win.exe"), &[]) {
+                if !admin && spawn_gui_detached(std::path::Path::new("btop4win.exe"), &[]) {
                     return Ok(());
                 }
-                if try_qs_ipc("panel", "toggle", &["perf"]) {
+                if admin {
+                    let sys_bin = obuntu_win_core::theme::default_bin_dir();
+                    let btop = sys_bin.join("btop4win.exe");
+                    if btop.is_file() && shell_execute_verb("runas", &btop.to_string_lossy(), "") {
+                        return Ok(());
+                    }
+                }
+                if !admin && try_qs_ipc("panel", "toggle", &["perf"]) {
                     return Ok(());
                 }
                 let _ = spawn_gui_detached(&obuntu_shell_exe(), &["--perf"]);
@@ -487,25 +719,45 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             } else {
                 String::new()
             };
+
+            // Optional Ghostty / Noctty / GhostWin support when explicitly invoked or selected
+            let pref = preferred_terminal_mode();
+            let want_ghostty = matches!(
+                app.to_ascii_lowercase().as_str(),
+                "ghostty" | "noctty" | "ghostwin"
+            ) || matches!(pref.as_str(), "ghostty" | "noctty" | "ghostwin");
+            if want_ghostty {
+                if let Some(gexe) = find_ghostty_exe() {
+                    let gparams = if params.is_empty() {
+                        String::new()
+                    } else {
+                        format!("-e {params}")
+                    };
+                    if shell_execute_verb(verb, &gexe.to_string_lossy(), &gparams) {
+                        return Ok(());
+                    }
+                }
+            }
+
             // Windows Terminal (`wt.exe`) is an MSIX App Execution Alias (`AppExecLink`) —
-            // `ShellExecuteW("open", ...)` reliably resolves the alias and spawns a visible
+            // `ShellExecuteW("open" / "runas", ...)` reliably resolves the alias and spawns a visible
             // `WindowsTerminal.exe` window (unlike `CreateProcess` with `DETACHED_PROCESS`).
-            let wt_local = std::env::var("LOCALAPPDATA")
-                .map(|l| {
-                    std::path::PathBuf::from(l)
-                        .join("Microsoft")
-                        .join("WindowsApps")
-                        .join("wt.exe")
-                })
-                .ok()
-                .filter(|p| p.exists());
-            if let Some(wt_path) = wt_local {
-                if shell_execute_open(&wt_path.to_string_lossy(), &params) {
+            if pref != "pwsh" {
+                if let Some(wt_path) = find_wt_exe() {
+                    if shell_execute_verb(verb, &wt_path.to_string_lossy(), &params) {
+                        return Ok(());
+                    }
+                }
+                if shell_execute_verb(verb, "wt.exe", &params) {
                     return Ok(());
                 }
             }
-            if shell_execute_open("wt.exe", &params) {
-                return Ok(());
+            if admin {
+                if shell_execute_verb("runas", "pwsh.exe", &params)
+                    || shell_execute_verb("runas", "powershell.exe", &params)
+                {
+                    return Ok(());
+                }
             }
             // Fallback to native console shell with CREATE_NEW_CONSOLE (never DETACHED_PROCESS!).
             let ps_args: Vec<&str> = if !inner.is_empty() && inner[0] != "bash" && inner[0] != "sh" {
@@ -522,21 +774,26 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             let private = app.eq_ignore_ascii_case("browser-private");
             let cur = obuntu_win_core::theme::default_state_root().join("current");
             if let Some(b) = obuntu_win_core::browsers::resolve_preferred_browser(&cur) {
-                // If an existing browser window was stranded hidden/minimized (e.g. across a WM restart),
-                // uncloak & surface it immediately instead of letting single-instance activation no-op!
-                if !private && rescue_and_focus_running_browser(&b.exe_path) {
+                if !admin && !private && rescue_and_focus_running_browser(&b.exe_path) {
                     return Ok(());
                 }
                 let low = b.exe_path.to_ascii_lowercase();
-                let flag: &[&str] = if !private {
-                    &[]
+                let flag_str = if !private {
+                    ""
                 } else if low.contains("firefox") || low.contains("zen") {
-                    &["--private-window"]
+                    "--private-window"
                 } else {
-                    &["--incognito"]
+                    "--incognito"
                 };
-                if spawn_gui_detached(std::path::Path::new(&b.exe_path), flag) {
-                    return Ok(());
+                if admin {
+                    if shell_execute_verb("runas", &b.exe_path, flag_str) {
+                        return Ok(());
+                    }
+                } else {
+                    let flag: &[&str] = if flag_str.is_empty() { &[] } else { &[flag_str] };
+                    if spawn_gui_detached(std::path::Path::new(&b.exe_path), flag) {
+                        return Ok(());
+                    }
                 }
             }
             // Clean Windows 11 PCs without a third-party browser installed yet: launch Edge directly
@@ -547,12 +804,19 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             ] {
                 let ep = std::path::Path::new(edge_path);
                 if ep.is_file() {
-                    if !private && rescue_and_focus_running_browser(edge_path) {
+                    if !admin && !private && rescue_and_focus_running_browser(edge_path) {
                         return Ok(());
                     }
-                    let flag: &[&str] = if private { &["--inprivate"] } else { &[] };
-                    if spawn_gui_detached(ep, flag) {
-                        return Ok(());
+                    let flag_str = if private { "--inprivate" } else { "" };
+                    if admin {
+                        if shell_execute_verb("runas", edge_path, flag_str) {
+                            return Ok(());
+                        }
+                    } else {
+                        let flag: &[&str] = if private { &["--inprivate"] } else { &[] };
+                        if spawn_gui_detached(ep, flag) {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -574,13 +838,24 @@ fn handle_obuntu_launch(args: &[String]) -> Result<(), String> {
             .into_iter()
             .find(|p| p.is_file())
             .unwrap_or_else(|| local_bin.join("obuntu-win-files.exe"));
-            let _ = spawn_gui_detached(&exe, &[]);
+            if admin {
+                let _ = shell_execute_verb("runas", &exe.to_string_lossy(), "");
+            } else {
+                let _ = spawn_gui_detached(&exe, &[]);
+            }
             Ok(())
         }
         "email" => win_ops::smart_open("mailto:"),
         "settings" => win_ops::smart_open("ms-settings:"),
         "" => Ok(()),
-        other => win_ops::smart_open(other),
+        other => {
+            if admin {
+                let _ = shell_execute_verb("runas", other, "");
+                Ok(())
+            } else {
+                win_ops::smart_open(other)
+            }
+        }
     }
 }
 
@@ -2761,6 +3036,14 @@ fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
 }
 
 fn spawn_terminal_cmd(title: &str, cmd_str: &str) {
+    let pref = preferred_terminal_mode();
+    if matches!(pref.as_str(), "ghostty" | "noctty" | "ghostwin") {
+        if let Some(gexe) = find_ghostty_exe() {
+            if spawn_gui_detached(&gexe, &["-e", "cmd.exe", "/K", cmd_str]) {
+                return;
+            }
+        }
+    }
     if !spawn_gui_detached(
         std::path::Path::new("wt.exe"),
         &["--title", title, "cmd.exe", "/K", cmd_str],
