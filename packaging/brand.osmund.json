@@ -1,0 +1,49 @@
+{
+  "_comment": "Prepared OSmund rebrand profile for Microsoft Store Win32 (.exe), WinGet, Inno Setup 6, and Azure Trusted Signing. Pass `-BrandPath packaging/brand.osmund.json` (or copy over packaging/brand.json at cutover).",
+  "app_name": "OSmund for Windows",
+  "short_name": "OSmund",
+  "publisher": "OSmund",
+  "publisher_id": "OSmund",
+  "package_identifier": "OSmund.OSmundForWindows",
+  "moniker": "osmund-win",
+  "install_dir_name": "OSmund",
+  "installer_base_prefix": "OSmund-Windows-Setup",
+  "app_guid": "{3A6F8C21-9D4E-4B17-8A52-054D554E4401}",
+  "primary_exe": "obuntu-win.exe",
+  "repo_owner": "osmund-os",
+  "repo_name": "osmund-windows",
+  "quickshell_repo": "osmund-os/quickshell",
+  "flea_repo": "osmund-os/flea",
+  "website_url": "https://osmund.uk",
+  "publisher_url": "https://osmund.uk",
+  "support_url": "https://osmund.dev/support",
+  "privacy_url": "https://osmund.uk/privacy",
+  "license": "MIT",
+  "license_url": "https://github.com/osmund-os/osmund-windows/blob/master/LICENSE",
+  "short_description": "OSmund for Windows: native Rust tiling window manager, Qt6/QML desktop shell, GPUI file manager, and security-preserving Windows performance optimization.",
+  "description": "OSmund for Windows brings the OSmund desktop experience (Hyprland-style tiling window manager, Qt6/QML TopBar/Dock/QuickPanel/App Center/Security Center, native GPUI Flea file manager, and reversible Windows bloat & fast-boot optimization) natively to Windows 10/11 while keeping Windows Defender, Firewall, UAC, BitLocker, Secure Boot, Windows Hello, and Windows Update 100% intact.",
+  "store_category": "Utilities & tools",
+  "tags": [
+    "osmund",
+    "desktop",
+    "tiling",
+    "window-manager",
+    "quickshell",
+    "hyprland",
+    "flea",
+    "productivity",
+    "performance",
+    "rust"
+  ],
+  "store_switches": {
+    "silent_install": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    "silent_with_progress": "/SILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+    "silent_uninstall": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+  },
+  "azure_trusted_signing": {
+    "endpoint": "https://uks.codesigning.azure.net/",
+    "account_name": "osmund-signing",
+    "certificate_profile_name": "osmund-public-trust",
+    "timestamp_url": "http://timestamp.acs.microsoft.com"
+  }
+}

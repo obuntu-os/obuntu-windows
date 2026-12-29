@@ -192,22 +192,25 @@ class ObuntuWindowsTests(unittest.TestCase):
             )
 
     def test_rebrand_and_microsoft_store_packaging(self) -> None:
-        brand_path = REPO_ROOT / "packaging/brand.json"
-        self.assertTrue(brand_path.is_file(), "packaging/brand.json missing")
-        brand = json.loads(brand_path.read_text(encoding="utf-8"))
-        for key in (
-            "app_name",
-            "short_name",
-            "publisher",
-            "package_identifier",
-            "install_dir_name",
-            "installer_base_prefix",
-            "app_guid",
-            "privacy_url",
-            "store_switches",
-            "azure_trusted_signing",
-        ):
-            self.assertIn(key, brand, f"brand.json missing {key}")
+        for brand_file in ("packaging/brand.json", "packaging/brand.osmund.json"):
+            brand_path = REPO_ROOT / brand_file
+            self.assertTrue(brand_path.is_file(), f"{brand_file} missing")
+            brand = json.loads(brand_path.read_text(encoding="utf-8"))
+            for key in (
+                "app_name",
+                "short_name",
+                "publisher",
+                "package_identifier",
+                "install_dir_name",
+                "installer_base_prefix",
+                "app_guid",
+                "privacy_url",
+                "store_switches",
+                "azure_trusted_signing",
+            ):
+                self.assertIn(key, brand, f"{brand_file} missing {key}")
+
+        self.assertTrue((REPO_ROOT / "docs/OSMUND-REBRAND-PLAN.md").is_file(), "OSMUND-REBRAND-PLAN.md missing")
 
         self.assertTrue((REPO_ROOT / "PRIVACY.md").is_file(), "PRIVACY.md missing")
         self.assertTrue(

@@ -10,6 +10,10 @@ on:
         description: 'SemVer version (e.g. 0.2.0)'
         required: true
         default: '0.2.0'
+      brand_file:
+        description: 'Brand manifest path (packaging/brand.json or packaging/brand.osmund.json)'
+        required: false
+        default: 'packaging/brand.json'
       require_signing:
         description: 'Fail if Azure Trusted Signing credentials are not configured (set true for Microsoft Store / WinGet release)'
         required: false
@@ -31,14 +35,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version & brand metadata from packaging/brand.json
+      - name: Resolve version & brand metadata from brand manifest
         id: meta
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $brand = Get-Content -Raw packaging/brand.json | ConvertFrom-Json
+          $brandFile = if ("${{ inputs.brand_file }}" -ne "") { "${{ inputs.brand_file }}" } else { "packaging/brand.json" }
+          $brand = Get-Content -Raw $brandFile | ConvertFrom-Json
           $ver = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" -replace '^v', '' }
           if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid SemVer: $ver" }
+          "brand_file=$brandFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "prefix=$($brand.installer_base_prefix)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "pkg_id=$($brand.package_identifier)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -115,7 +121,7 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
-          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}" -BrandPath "${{ steps.meta.outputs.brand_file }}"
 
       - name: Authenticode-sign final installer via Azure Trusted Signing
         if: steps.meta.outputs.has_azure == 'True'
@@ -137,7 +143,7 @@ jobs:
           $exe = "dist\installer\${{ steps.meta.outputs.prefix }}-v${{ steps.meta.outputs.version }}-x64.exe"
           $sig = Get-AuthenticodeSignature -FilePath $exe
           if ($sig.Status -ne "Valid") { throw "Signed installer signature invalid: $($sig.Status)" }
-          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}" -SkipInstallerBuild
+          .\packaging\store\build-store-release.ps1 -Version "${{ steps.meta.outputs.version }}" -BrandPath "${{ steps.meta.outputs.brand_file }}" -SkipInstallerBuild
 
       - name: Upload Store & WinGet Release Bundle Artifact
         uses: actions/upload-artifact@v4
