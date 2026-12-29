@@ -904,6 +904,25 @@ pub fn run_native_linux_cmd(cmd: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "obuntu-computer" => {
+            if matches!(
+                args.first().map(String::as_str),
+                Some(
+                    "pilot"
+                        | "toggle"
+                        | "pause"
+                        | "continue"
+                        | "handback"
+                        | "handle"
+                        | "abort"
+                        | "panel"
+                        | "prefs"
+                        | "backends"
+                        | "tasks"
+                        | "status"
+                )
+            ) {
+                return crate::win_ai::handle_obuntu_computer_cli(args);
+            }
             let mut full = vec!["computer".to_string()];
             full.extend_from_slice(args);
             computer_cli(&full, args.iter().any(|a| a == "--json"))
