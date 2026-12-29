@@ -9,6 +9,10 @@ add_library(ObuntuCredentialProvider SHARED
     ObuntuCredentialProvider.def
 )
 
+set_target_properties(ObuntuCredentialProvider PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded"
+)
+
 target_link_libraries(ObuntuCredentialProvider PRIVATE
     ole32
     shlwapi

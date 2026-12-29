@@ -1,19 +1,22 @@
-// Obuntu Credential Provider v2 Prototype (`ICredentialProvider` + `ICredentialProviderCredential2`)
+// Obuntu Credential Provider v2 (`ICredentialProvider` + `ICredentialProviderCredential2`)
 // Security model:
 // - NEVER bypasses Windows authentication, Windows Hello, PIN, BitLocker, or Winlogon!
-// - Renders an Obuntu-branded tile inside official `LogonUI.exe` and serializes standard
-//   `KERB_INTERACTIVE_UNLOCK_LOGON` payloads to Windows LSA (`LsaLogonUser`).
-// - Opt-in ONLY via `obuntu-win greeter install-experimental --experimental-credential-provider`.
-//   For everyday use on Windows 11 Home/Pro with HVCI & Windows Hello, prefer `obuntu-win lockscreen apply`
-//   which styles official Windows Lock Screen & LogonUI with zero SYSTEM-level unsigned DLL risk.
+// - Renders an Obuntu-branded sign-in tile for every local/Microsoft/domain user inside
+//   official `LogonUI.exe`, packing credentials with official `CredPackAuthenticationBufferW`
+//   for both `CPUS_LOGON` and `CPUS_UNLOCK_WORKSTATION`.
+// - Opt-in ONLY via `obuntu-win greeter install-experimental --experimental-credential-provider`
+//   (uninstall anytime via `obuntu-win greeter uninstall`).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
+#include <wincred.h>
+#include <propkey.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <new>
+#include <vector>
 
 // {7E4D8B12-4F3A-4E81-9C25-0B0A7010B011}
 static const GUID CLSID_ObuntuCredentialProvider = {
@@ -53,12 +56,13 @@ static const CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE kFieldInteractive[OBFID
 
 class ObuntuCredential final : public ICredentialProviderCredential2 {
 public:
-    ObuntuCredential() : m_ref(1) {
+    explicit ObuntuCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus)
+        : m_ref(1), m_cpus(cpus) {
         InterlockedIncrement(&g_dllRefCount);
         m_password[0] = L'\0';
         m_sid[0] = L'\0';
-        m_userName[0] = L'\0';
-        m_domain[0] = L'\0';
+        m_displayName[0] = L'\0';
+        m_qualifiedName[0] = L'\0';
     }
 
     ~ObuntuCredential() {
@@ -73,14 +77,36 @@ public:
             StringCchCopyW(m_sid, ARRAYSIZE(m_sid), sid);
             CoTaskMemFree(sid);
         }
-        LPWSTR name = nullptr;
-        if (SUCCEEDED(user->GetStringValue(PKEY_Identity_UserName, &name)) && name) {
-            StringCchCopyW(m_userName, ARRAYSIZE(m_userName), name);
-            CoTaskMemFree(name);
+        LPWSTR qual = nullptr;
+        if (SUCCEEDED(user->GetStringValue(PKEY_Identity_QualifiedUserName, &qual)) && qual) {
+            StringCchCopyW(m_qualifiedName, ARRAYSIZE(m_qualifiedName), qual);
+            CoTaskMemFree(qual);
         }
-        DWORD domLen = ARRAYSIZE(m_domain);
-        GetComputerNameW(m_domain, &domLen);
-        return S_OK;
+        LPWSTR disp = nullptr;
+        if (SUCCEEDED(user->GetStringValue(PKEY_Identity_DisplayName, &disp)) && disp) {
+            StringCchCopyW(m_displayName, ARRAYSIZE(m_displayName), disp);
+            CoTaskMemFree(disp);
+        }
+        if (!m_qualifiedName[0]) {
+            LPWSTR uname = nullptr;
+            if (SUCCEEDED(user->GetStringValue(PKEY_Identity_UserName, &uname)) && uname) {
+                WCHAR comp[128] = {};
+                DWORD cLen = ARRAYSIZE(comp);
+                if (wcschr(uname, L'\\') || wcschr(uname, L'@') || !GetComputerNameW(comp, &cLen)) {
+                    StringCchCopyW(m_qualifiedName, ARRAYSIZE(m_qualifiedName), uname);
+                } else {
+                    StringCchPrintfW(m_qualifiedName, ARRAYSIZE(m_qualifiedName), L"%s\\%s", comp, uname);
+                }
+                if (!m_displayName[0]) {
+                    StringCchCopyW(m_displayName, ARRAYSIZE(m_displayName), uname);
+                }
+                CoTaskMemFree(uname);
+            }
+        }
+        if (!m_displayName[0] && m_qualifiedName[0]) {
+            StringCchCopyW(m_displayName, ARRAYSIZE(m_displayName), m_qualifiedName);
+        }
+        return m_qualifiedName[0] ? S_OK : E_FAIL;
     }
 
     // IUnknown
@@ -103,6 +129,11 @@ public:
 
     // ICredentialProviderCredential2
     IFACEMETHODIMP GetUserSid(LPWSTR* ppszSid) override {
+        if (!ppszSid) return E_POINTER;
+        if (!m_sid[0]) {
+            *ppszSid = nullptr;
+            return S_FALSE;
+        }
         return SHStrDupW(m_sid, ppszSid);
     }
 
@@ -129,9 +160,15 @@ public:
         return S_OK;
     }
     IFACEMETHODIMP GetStringValue(DWORD dwFieldID, LPWSTR* ppwsz) override {
+        if (!ppwsz) return E_POINTER;
         switch (dwFieldID) {
-        case OBFID_TILE_LABEL: return SHStrDupW(m_userName[0] ? m_userName : L"Obuntu", ppwsz);
-        case OBFID_SUBTITLE:   return SHStrDupW(L"Obuntu for Windows · Obsidian", ppwsz);
+        case OBFID_TILE_LABEL: return SHStrDupW(m_displayName[0] ? m_displayName : L"Obuntu", ppwsz);
+        case OBFID_SUBTITLE:
+            return SHStrDupW(
+                m_cpus == CPUS_UNLOCK_WORKSTATION
+                    ? L"Obuntu for Windows · Unlock session"
+                    : L"Obuntu for Windows · Sign in",
+                ppwsz);
         case OBFID_PASSWORD:   return SHStrDupW(m_password, ppwsz);
         case OBFID_SUBMIT:     return SHStrDupW(L"Sign in", ppwsz);
         default: return E_INVALIDARG;
@@ -170,38 +207,27 @@ public:
         if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-        const USHORT domBytes  = static_cast<USHORT>(wcslen(m_domain) * sizeof(WCHAR));
-        const USHORT userBytes = static_cast<USHORT>(wcslen(m_userName) * sizeof(WCHAR));
-        const USHORT passBytes = static_cast<USHORT>(wcslen(m_password) * sizeof(WCHAR));
-        const DWORD total = static_cast<DWORD>(sizeof(KERB_INTERACTIVE_UNLOCK_LOGON) + domBytes + userBytes + passBytes);
-
-        BYTE* buf = static_cast<BYTE*>(CoTaskMemAlloc(total));
+        // Pack using official Windows CredPackAuthenticationBufferW — handles Local, Microsoft
+        // Account, and Domain credentials cleanly for both Logon and Workstation Unlock!
+        DWORD cbBuf = 0;
+        CredPackAuthenticationBufferW(0, m_qualifiedName, m_password, nullptr, &cbBuf);
+        if (cbBuf == 0) {
+            return E_FAIL;
+        }
+        BYTE* buf = static_cast<BYTE*>(CoTaskMemAlloc(cbBuf));
         if (!buf) return E_OUTOFMEMORY;
-        ZeroMemory(buf, total);
-
-        auto* logon = reinterpret_cast<KERB_INTERACTIVE_UNLOCK_LOGON*>(buf);
-        logon->Logon.MessageType = KerbInteractiveLogon;
-        BYTE* cursor = buf + sizeof(KERB_INTERACTIVE_UNLOCK_LOGON);
-
-        auto writeUnicodeStr = [&](UNICODE_STRING& us, const WCHAR* src, USHORT lenBytes) {
-            us.Length = lenBytes;
-            us.MaximumLength = lenBytes;
-            us.Buffer = reinterpret_cast<PWSTR>(cursor - buf); // Relative offset for serialized CredProv buffer
-            if (lenBytes > 0) {
-                memcpy(cursor, src, lenBytes);
-                cursor += lenBytes;
-            }
-        };
-        writeUnicodeStr(logon->Logon.LogonDomainName, m_domain, domBytes);
-        writeUnicodeStr(logon->Logon.UserName, m_userName, userBytes);
-        writeUnicodeStr(logon->Logon.Password, m_password, passBytes);
+        if (!CredPackAuthenticationBufferW(0, m_qualifiedName, m_password, buf, &cbBuf)) {
+            CoTaskMemFree(buf);
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
 
         ULONG authPkg = 0;
         HANDLE lsa = nullptr;
         if (LsaConnectUntrusted(&lsa) == 0 && lsa) {
+            static constexpr char kNegotiatePkg[] = "Negotiate";
             LSA_STRING pkgName{};
-            pkgName.Buffer = const_cast<PCHAR>(NEGOSSP_NAME_A);
-            pkgName.Length = static_cast<USHORT>(strlen(NEGOSSP_NAME_A));
+            pkgName.Buffer = const_cast<PCHAR>(kNegotiatePkg);
+            pkgName.Length = static_cast<USHORT>(sizeof(kNegotiatePkg) - 1);
             pkgName.MaximumLength = pkgName.Length;
             LsaLookupAuthenticationPackage(lsa, &pkgName, &authPkg);
             LsaDeregisterLogonProcess(lsa);
@@ -209,32 +235,37 @@ public:
 
         pcpcs->ulAuthenticationPackage = authPkg;
         pcpcs->clsidCredentialProvider = CLSID_ObuntuCredentialProvider;
-        pcpcs->cbSerialization = total;
+        pcpcs->cbSerialization = cbBuf;
         pcpcs->rgbSerialization = buf;
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
         SecureZeroMemory(m_password, sizeof(m_password));
         return S_OK;
     }
 
-    IFACEMETHODIMP ReportResult(NTSTATUS, NTSTATUS, LPWSTR* ppwszOptionalStatusText,
+    IFACEMETHODIMP ReportResult(NTSTATUS ntsStatus, NTSTATUS, LPWSTR* ppwszOptionalStatusText,
                                 CREDENTIAL_PROVIDER_STATUS_ICON* pcpsiOptionalStatusIcon) override {
         if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
+        if (ntsStatus != 0 && ppwszOptionalStatusText) {
+            SHStrDupW(L"The password is incorrect. Try again.", ppwszOptionalStatusText);
+            if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+        }
         return S_OK;
     }
 
 private:
     LONG m_ref;
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO m_cpus;
     ICredentialProviderCredentialEvents* m_events = nullptr;
     WCHAR m_sid[128];
-    WCHAR m_userName[128];
-    WCHAR m_domain[128];
+    WCHAR m_displayName[128];
+    WCHAR m_qualifiedName[256];
     WCHAR m_password[256];
 };
 
 class ObuntuCredentialProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
 public:
-    ObuntuCredentialProvider() : m_ref(1) { InterlockedIncrement(&g_dllRefCount); }
+    ObuntuCredentialProvider() : m_ref(1), m_cpus(CPUS_INVALID) { InterlockedIncrement(&g_dllRefCount); }
     ~ObuntuCredentialProvider() {
         ClearCredentials();
         InterlockedDecrement(&g_dllRefCount);
@@ -263,7 +294,10 @@ public:
     }
 
     IFACEMETHODIMP SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus, DWORD) override {
-        if (cpus == CPUS_LOGON || cpus == CPUS_UNLOCK_WORKSTATION) return S_OK;
+        if (cpus == CPUS_LOGON || cpus == CPUS_UNLOCK_WORKSTATION) {
+            m_cpus = cpus;
+            return S_OK;
+        }
         return E_NOTIMPL;
     }
     IFACEMETHODIMP SetSerialization(const CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION*) override { return E_NOTIMPL; }
@@ -275,11 +309,19 @@ public:
         if (!users) return E_INVALIDARG;
         DWORD count = 0;
         if (FAILED(users->GetCount(&count)) || count == 0) return S_OK;
-        ICredentialProviderUser* u = nullptr;
-        if (SUCCEEDED(users->GetAt(0, &u)) && u) {
-            m_cred = new (std::nothrow) ObuntuCredential();
-            if (m_cred) m_cred->Initialize(u);
-            u->Release();
+        for (DWORD i = 0; i < count; ++i) {
+            ICredentialProviderUser* u = nullptr;
+            if (SUCCEEDED(users->GetAt(i, &u)) && u) {
+                auto* cred = new (std::nothrow) ObuntuCredential(m_cpus);
+                if (cred) {
+                    if (SUCCEEDED(cred->Initialize(u))) {
+                        m_creds.push_back(cred);
+                    } else {
+                        cred->Release();
+                    }
+                }
+                u->Release();
+            }
         }
         return S_OK;
     }
@@ -291,7 +333,8 @@ public:
     }
     IFACEMETHODIMP GetFieldDescriptorAt(DWORD dwIndex, CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR** ppcpfd) override {
         if (dwIndex >= OBFID_COUNT || !ppcpfd) return E_INVALIDARG;
-        auto* out = static_cast<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR*>(CoTaskMemAlloc(sizeof(*out)));
+        auto* out = static_cast<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR*>(
+            CoTaskMemAlloc(sizeof(CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR)));
         if (!out) return E_OUTOFMEMORY;
         *out = kFieldDescriptors[dwIndex];
         SHStrDupW(kFieldDescriptors[dwIndex].pszLabel, &out->pszLabel);
@@ -300,22 +343,26 @@ public:
     }
     IFACEMETHODIMP GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefault, BOOL* pbAutoLogonWithDefault) override {
         if (!pdwCount || !pdwDefault || !pbAutoLogonWithDefault) return E_POINTER;
-        *pdwCount = m_cred ? 1 : 0;
+        *pdwCount = static_cast<DWORD>(m_creds.size());
         *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
         *pbAutoLogonWithDefault = FALSE;
         return S_OK;
     }
     IFACEMETHODIMP GetCredentialAt(DWORD dwIndex, ICredentialProviderCredential** ppcpc) override {
-        if (dwIndex != 0 || !m_cred || !ppcpc) return E_INVALIDARG;
-        return m_cred->QueryInterface(IID_PPV_ARGS(ppcpc));
+        if (dwIndex >= m_creds.size() || !ppcpc) return E_INVALIDARG;
+        return m_creds[dwIndex]->QueryInterface(IID_PPV_ARGS(ppcpc));
     }
 
 private:
     void ClearCredentials() {
-        if (m_cred) { m_cred->Release(); m_cred = nullptr; }
+        for (auto* c : m_creds) {
+            if (c) c->Release();
+        }
+        m_creds.clear();
     }
     LONG m_ref;
-    ObuntuCredential* m_cred = nullptr;
+    CREDENTIAL_PROVIDER_USAGE_SCENARIO m_cpus;
+    std::vector<ObuntuCredential*> m_creds;
 };
 
 class ObuntuClassFactory final : public IClassFactory {
@@ -367,9 +414,9 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
     return hr;
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        // Keep DLL lightweight in LogonUI.exe
+        DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
 }

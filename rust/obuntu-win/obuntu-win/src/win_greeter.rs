@@ -75,15 +75,24 @@ pub struct LockScreenStatus {
 fn resolve_theme_wallpaper_path(theme_id: &str) -> PathBuf {
     let prog_wp = PathBuf::from(r"C:\ProgramData\Obuntu\wallpapers");
     let user_wp = default_state_root().join("wallpapers");
-    let candidates = [
-        prog_wp.join(format!("{theme_id}.jpg")),
-        user_wp.join(format!("{theme_id}.jpg")),
-        prog_wp.join("obuntu-obsidian.jpg"),
-        user_wp.join("obuntu-obsidian.jpg"),
+    let installed_wp = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(r"..\wallpapers")));
+    let mut dirs = vec![prog_wp.clone(), user_wp];
+    if let Some(iw) = installed_wp {
+        dirs.push(iw);
+    }
+    let names = [
+        format!("{theme_id}.jpg"),
+        format!("{theme_id}.png"),
+        "obuntu-obsidian.jpg".to_string(),
     ];
-    for c in candidates {
-        if c.is_file() {
-            return c;
+    for d in &dirs {
+        for n in &names {
+            let c = d.join(n);
+            if c.is_file() {
+                return c;
+            }
         }
     }
     prog_wp.join("obuntu-obsidian.jpg")
@@ -299,22 +308,34 @@ pub fn greeter_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), 
                         .into(),
                 );
             }
-            let dll = PathBuf::from(r"C:\ProgramData\Obuntu\greeter\ObuntuCredentialProvider.dll");
-            if !dll.is_file() {
-                return Err(format!(
-                    "Built DLL not found at {} (compile windows/greeter/ObuntuCredentialProvider first)",
-                    dll.display()
-                ));
-            }
+            let cur_bin_dll = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("ObuntuCredentialProvider.dll")));
+            let progdata_dll = PathBuf::from(r"C:\ProgramData\Obuntu\greeter\ObuntuCredentialProvider.dll");
+            let dll = cur_bin_dll
+                .filter(|p| p.is_file())
+                .or_else(|| progdata_dll.is_file().then_some(progdata_dll.clone()))
+                .ok_or_else(|| {
+                    format!(
+                        "Built DLL not found in <bin>\\ObuntuCredentialProvider.dll or {} (compile windows/greeter/ObuntuCredentialProvider first)",
+                        progdata_dll.display()
+                    )
+                })?;
             if dry_run {
-                println!("[dry-run] Would register ObuntuCredentialProvider.dll under CLSID {clsid}");
+                println!(
+                    "[dry-run] Would register {} under CLSID {clsid}",
+                    dll.display()
+                );
                 return Ok(());
             }
             let _ = win_ops::create_snapshot("pre-greeter-cp", false);
             win_ops::reg_set_sz(&cp_reg, "", "ObuntuCredentialProvider")?;
             win_ops::reg_set_sz(&com_reg, "", &dll.display().to_string())?;
             win_ops::reg_set_sz(&com_reg, "ThreadingModel", "Apartment")?;
-            println!("[greeter] Registered experimental ObuntuCredentialProvider (Winlogon native auth preserved).");
+            println!(
+                "[greeter] Registered experimental ObuntuCredentialProvider ({}) — Winlogon native auth preserved.",
+                dll.display()
+            );
             Ok(())
         }
         "uninstall" => {
