@@ -51,6 +51,8 @@ Source: "..\..\dist\windows\obuntu-win.exe"; DestDir: "{app}\bin"; Flags: ignore
 Source: "..\..\dist\windows\obuntu-win-shell.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\windows\obuntu-win-wm.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\dist\windows\obuntu-win-files.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+; Optional experimental LogonUI Credential Provider v2 DLL (never registered by default; opt-in via `obuntu-win greeter install-experimental --experimental-credential-provider`)
+Source: "..\..\dist\windows\ObuntuCredentialProvider.dll"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 ; Optional bundled real Quickshell Qt6/QML + real GPUI Flea (staged under dist\bundle\ when present)
 Source: "..\..\dist\bundle\*"; DestDir: "{app}\bin"; Excludes: "vc_redist.x64.exe"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 ; Quickshell, Qt and Flea need the Visual C++ runtime, which a clean Windows does not have
@@ -73,7 +75,8 @@ Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux enable"; Flags: runhid
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open Obuntu for Windows Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
 
 [UninstallRun]
-; Always cleanly undo optional .deb shims & restore default explorer.exe shell before removing binaries!
+; Always cleanly unregister experimental greeter, undo optional .deb shims & restore default explorer.exe shell before removing binaries!
+Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "greeter uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuUninstallGreeter"
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux undo"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuUndoDeb"
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "shell restore"; Flags: runhidden waituntilterminated; RunOnceId: "ObuntuRestoreExplorer"
 
