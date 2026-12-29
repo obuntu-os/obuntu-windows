@@ -11,6 +11,34 @@ mod wallpaper;
 #[cfg(windows)]
 mod win_shell;
 
+#[cfg(windows)]
+fn apply_power_throttling(eco_qos: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    const IGNORE_TIMER_RES: u32 = 0x4;
+    let mask = if eco_qos {
+        IGNORE_TIMER_RES | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    } else {
+        IGNORE_TIMER_RES
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: mask,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -20,6 +48,8 @@ fn main() {
 
     #[cfg(windows)]
     {
+        let is_bg_daemon = args.iter().any(|a| a == "--supervisor" || a == "--wallpaper");
+        apply_power_throttling(is_bg_daemon);
         win_shell::enable_dpi_awareness();
         let res = if args.iter().any(|a| a == "--supervisor") {
             win_shell::run_supervisor()

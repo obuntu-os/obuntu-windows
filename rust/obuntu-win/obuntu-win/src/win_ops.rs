@@ -1255,6 +1255,7 @@ pub struct SlimOptions {
     pub prune_drivers: bool,
     pub winsxs_cleanup: bool,
     pub compact_os: bool,
+    pub disable_reserved_storage: bool,
     pub disable_hiberfil: bool,
     pub cap_pagefile_mb: Option<u32>,
     pub cap_vss_pct: Option<u32>,
@@ -1277,6 +1278,7 @@ impl Default for SlimOptions {
             prune_drivers: false,
             winsxs_cleanup: false,
             compact_os: false,
+            disable_reserved_storage: false,
             disable_hiberfil: false,
             cap_pagefile_mb: None,
             cap_vss_pct: Some(2),
@@ -1303,6 +1305,7 @@ pub struct SlimReport {
     pub caches_mb_reclaimed: u64,
     pub winsxs_ran: bool,
     pub compact_os_ran: bool,
+    pub reserved_storage_disabled: bool,
     pub hiberfil_disabled: bool,
     pub pagefile_capped_mb: Option<u32>,
     pub vss_capped_pct: Option<u32>,
@@ -1919,21 +1922,38 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 5. Microsoft-supported WinSxS superseded component cleanup BEFORE capability removal
-    //    (avoids 0x800f0806 pending servicing transaction lock; keeps Windows Update 100% intact)
+    // 5. Microsoft-supported WinSxS superseded component cleanup (/ResetBase reclaims 1.5-4 GiB!)
+    //    BEFORE capability removal (avoids 0x800f0806 lock; keeps Windows Update 100% intact)
     let mut winsxs_ran = false;
     if opts.winsxs_cleanup {
         if dry_run {
-            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup");
+            println!("[dry-run] [slim] Would run dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase");
             winsxs_ran = true;
         } else {
-            println!("[slim] Running DISM StartComponentCleanup (safe WinSxS servicing cleanup)...");
+            println!("[slim] Running DISM StartComponentCleanup /ResetBase (safe WinSxS baseline cleanup)...");
             winsxs_ran = run_bounded_cmd(
                 "dism.exe",
-                &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
-                360,
+                &["/Online", "/Cleanup-Image", "/StartComponentCleanup", "/ResetBase"],
+                480,
             );
-            println!("[slim] DISM StartComponentCleanup finished (ok={winsxs_ran}).");
+            println!("[slim] DISM StartComponentCleanup /ResetBase finished (ok={winsxs_ran}).");
+        }
+    }
+
+    // 5b. Optional official Microsoft Reserved Storage disable (frees 4-7 GiB on C:; Windows Update stays 100% intact)
+    let mut reserved_storage_disabled = false;
+    if opts.disable_reserved_storage {
+        if dry_run {
+            println!("[dry-run] [slim] Would disable Windows Reserved Storage via dism.exe /Online /Set-ReservedStorageState /State:Disabled (reclaims 4-7 GiB)");
+            reserved_storage_disabled = true;
+        } else {
+            println!("[slim] Disabling Windows Reserved Storage (reclaims 4-7 GiB safely)...");
+            reserved_storage_disabled = run_bounded_cmd(
+                "dism.exe",
+                &["/Online", "/Set-ReservedStorageState", "/State:Disabled"],
+                120,
+            );
+            println!("[slim] Reserved Storage disabled (ok={reserved_storage_disabled}).");
         }
     }
 
@@ -2266,6 +2286,7 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         caches_mb_reclaimed,
         winsxs_ran,
         compact_os_ran,
+        reserved_storage_disabled,
         hiberfil_disabled,
         pagefile_capped_mb,
         vss_capped_pct,

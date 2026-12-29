@@ -43,7 +43,7 @@ USAGE:
   obuntu-win setup [--gui | --tui]   (launch Native Rust GUI Setup App or interactive PowerShell TUI)
   obuntu-win audit [--json]
   obuntu-win debloat [--profile minimal|workstation|enterprise] [--keep-xbox] [--keep-onedrive] [--dry-run]
-  obuntu-win slim [--compact-os] [--winsxs] [--prune-drivers] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--no-autologgers] [--no-defender-tune] [--dry-run] [--json]
+  obuntu-win slim [--max] [--compact-os] [--winsxs] [--no-reserved-storage] [--prune-drivers] [--no-hiberfil] [--cap-pagefile [MB]] [--no-capabilities] [--no-autologgers] [--no-defender-tune] [--dry-run] [--json]
   obuntu-win index build|status|clear [--drive C] [--root <dir>] [--json]
   obuntu-win search <query> [--drive C] [--root <dir>] [--rebuild] [--limit N] [--json]
   obuntu-win procs [--top N] [--group-svchost] [--json]
@@ -325,10 +325,13 @@ fn main() {
             }
         }
         "slim" => {
-            let compact_os = has_flag(&args, "--compact-os");
-            let winsxs = has_flag(&args, "--winsxs");
-            let prune_drivers = has_flag(&args, "--prune-drivers");
-            let no_hiberfil = has_flag(&args, "--no-hiberfil");
+            let max_mode = has_flag(&args, "--max");
+            let compact_os = max_mode || has_flag(&args, "--compact-os");
+            let winsxs = max_mode || has_flag(&args, "--winsxs");
+            #[allow(unused_variables)]
+            let no_reserved_storage = max_mode || has_flag(&args, "--no-reserved-storage");
+            let prune_drivers = max_mode || has_flag(&args, "--prune-drivers");
+            let no_hiberfil = max_mode || has_flag(&args, "--no-hiberfil");
             let fast = has_flag(&args, "--fast");
             let no_caps = fast || has_flag(&args, "--no-capabilities");
             #[allow(unused_variables)]
@@ -354,6 +357,7 @@ fn main() {
                     prune_drivers,
                     winsxs_cleanup: winsxs,
                     compact_os,
+                    disable_reserved_storage: no_reserved_storage,
                     disable_hiberfil: no_hiberfil,
                     cap_pagefile_mb,
                     ..win_ops::SlimOptions::default()
