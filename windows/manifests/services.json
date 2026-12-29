@@ -94,6 +94,7 @@
     "Copilot",
     "SystemSettings",
     "ShellHost",
+    "vctip",
     "MicTray64",
     "HotKeyServiceUWP",
     "LanWlanWwanSwitchingServiceUWP",
@@ -208,7 +209,9 @@
     "ASUSLinkRemote",
     "AGSService",
     "AGMService",
-    "NvTelemetryContainer"
+    "NvTelemetryContainer",
+    "cphs",
+    "VSStandardCollectorService150"
   ],
   "boot_delayed_services": [
     "valWBFPolicyService",

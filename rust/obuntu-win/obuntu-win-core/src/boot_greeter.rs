@@ -55,6 +55,9 @@ pub struct BootOptimizeReport {
     pub svchost_split_kb_set: u32,
     pub shell_handoff_fast_tuned: bool,
     pub live_patch_task_delayed_logon: bool,
+    pub quiet_boot_applied: bool,
+    pub fast_startup_enabled: bool,
+    pub power_plan_balanced: bool,
 }
 
 fn extract_event_data_field(block: &str, name: &str) -> Option<String> {
@@ -367,6 +370,24 @@ pub const OBUNTU_LOCKSCREEN_DWORD_POLICIES: &[LockScreenPolicySpec] = &[
         name: "DisableLockScreenAppNotifications",
         value: 1,
         description: "Hide Lock Screen weather/news/fun-fact clutter badges",
+    },
+    LockScreenPolicySpec {
+        path: r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Lock Screen",
+        name: "LockScreenWidgetsEnabled",
+        value: 0,
+        description: "Disable Windows 11 Lock Screen weather/finance/sports widgets",
+    },
+    LockScreenPolicySpec {
+        path: r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Lock Screen",
+        name: "LockScreenWidgetsSystemCurationEnabled",
+        value: 0,
+        description: "Disable automatic Microsoft Lock Screen widget curation",
+    },
+    LockScreenPolicySpec {
+        path: r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Lock Screen",
+        name: "AutoSelectWidgetsOnLockScreen",
+        value: 0,
+        description: "Prevent Windows from re-enabling default Lock Screen widgets",
     },
     LockScreenPolicySpec {
         path: r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",

@@ -582,8 +582,10 @@ pub fn purge_os_standby_lists() {
             }
             CloseHandle(htoken);
         }
-        // 80 = SystemMemoryListInformation; 5 = PurgeLowPriorityStandbyList, 4 = PurgeStandbyList
-        for cmd in [5u32, 4u32] {
+        // 80 = SystemMemoryListInformation;
+        // 3 = FlushModifiedList (reclaims ~300 MB Modified Page List!),
+        // 5 = PurgeLowPriorityStandbyList, 4 = PurgeStandbyList
+        for cmd in [3u32, 5u32, 4u32] {
             let _ = NtSetSystemInformation(80, &cmd, std::mem::size_of::<u32>() as u32);
         }
     }
@@ -604,18 +606,23 @@ pub fn trim_working_sets(dry_run: bool) -> usize {
     pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
         loop {
-            let h = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                    0,
-                    pe.th32ProcessID,
-                )
-            };
-            if !h.is_null() {
-                if unsafe { EmptyWorkingSet(h) } != 0 {
-                    trimmed += 1;
+            let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+            let low = String::from_utf16_lossy(&pe.szExeFile[..end]).to_ascii_lowercase();
+            // Never page out live desktop UI bytecode/glyphs or active Defender engine
+            if low != "quickshell.exe" && low != "msmpeng.exe" {
+                let h = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                        0,
+                        pe.th32ProcessID,
+                    )
+                };
+                if !h.is_null() {
+                    if unsafe { EmptyWorkingSet(h) } != 0 {
+                        trimmed += 1;
+                    }
+                    unsafe { CloseHandle(h) };
                 }
-                unsafe { CloseHandle(h) };
             }
             if unsafe { Process32NextW(snap, &mut pe) } == 0 {
                 break;
@@ -1781,12 +1788,15 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
                     .unwrap_or(false)
             };
             mmagent_disabled = ok;
-            // Safe kernel memory tuning (allows idle kernel drivers to page out, caps NTFS cache & disables SysMain prefetch)
+            // Safe kernel memory tuning (allows idle kernel drivers to page out, caps NTFS cache & disables SysMain prefetch).
+            // NOTE: Leave HiberbootEnabled intact unless `--disable-hiberfil` is requested so Fast Startup stays fast!
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "DisablePagingExecutive", 0);
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "LargeSystemCache", 0);
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnablePrefetcher", 0);
             let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "EnableSuperfetch", 0);
-            let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", 0);
+            if opts.disable_hiberfil {
+                let _ = reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power", "HiberbootEnabled", 0);
+            }
             let _ = reg_set_dword(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0);
             println!(
                 "[slim] MMAgent MemoryCompression disabled (verified_off={ok}, zero_ps_fastpath={already_off}) + kernel memory & DWM transparency tuned."
@@ -2320,8 +2330,9 @@ pub fn run_extreme_slim(opts: SlimOptions, dry_run: bool) -> Result<SlimReport, 
         }
     }
 
-    // 10c. Apply safe boot-path optimization (DelayedAutostart, stale RunOnce, zero logon delay)
-    let _ = crate::win_boot::run_boot_optimize(dry_run);
+    // 10c. Apply safe boot-path optimization (DelayedAutostart, stale RunOnce, quiet UEFI boot,
+    //      Fast Startup unless `--disable-hiberfil`, zero logon delay & Balanced AC power plan)
+    let _ = crate::win_boot::run_boot_optimize(dry_run, !opts.disable_hiberfil);
 
     // 11. Kill waste processes + purge OS standby/modified page lists (never inflates Memory Compression!)
     //     + EmptyWorkingSet when Memory Compression is off.

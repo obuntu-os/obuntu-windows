@@ -16,8 +16,78 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_USERS, KEY_WRITE, REG_SZ,
 };
 
+const OBUNTU_CP_CLSID: &str = "{7E4D8B12-4F3A-4E81-9C25-0B0A7010B011}";
+const STOCK_PASSWORD_CP_CLSID: &str = "{60B78E88-EAD8-445C-9CFD-0B87F74EA6CD}";
+
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Resolves the current interactive user's SID string (e.g. `S-1-5-21-...`) natively via Win32 (zero PowerShell).
+fn current_user_sid_native() -> Option<String> {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let mut htok: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut htok) } == 0 || htok.is_null() {
+        return None;
+    }
+    let mut need: u32 = 0;
+    unsafe { GetTokenInformation(htok, TokenUser, std::ptr::null_mut(), 0, &mut need) };
+    if need == 0 {
+        unsafe { CloseHandle(htok) };
+        return None;
+    }
+    let mut buf = vec![0u8; need as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            htok,
+            TokenUser,
+            buf.as_mut_ptr() as *mut c_void,
+            need,
+            &mut need,
+        )
+    };
+    unsafe { CloseHandle(htok) };
+    if ok == 0 {
+        return None;
+    }
+    let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut wptr: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(tu.User.Sid, &mut wptr) } == 0 || wptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *wptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(wptr, len) };
+    let sid = String::from_utf16_lossy(slice);
+    unsafe { LocalFree(wptr as *mut c_void) };
+    Some(sid)
+}
+
+/// Points LogonUI's preferred default tile for the current user at `provider_clsid` without ever
+/// disabling or filtering stock Windows Hello / PIN / Password providers (100% lockout-safe!).
+fn set_preferred_logon_provider(provider_clsid: &str) {
+    let logon_ui = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI";
+    let _ = win_ops::reg_set_sz(logon_ui, "LastLoggedOnProvider", provider_clsid);
+    if let Some(sid) = current_user_sid_native() {
+        let _ = win_ops::reg_set_sz(&format!(r"{logon_ui}\UserTile"), &sid, provider_clsid);
+    }
 }
 
 fn reg_set_hku_default_sz(subkey: &str, name: &str, val: &str) -> bool {
@@ -261,6 +331,15 @@ pub fn apply_obuntu_lockscreen(theme_override: Option<&str>, dry_run: bool) -> R
         apply_winrt_lockscreen_image(&effective_wp);
     }
 
+    // 6. If ObuntuCredentialProvider is already registered, select it as LogonUI's preferred tile
+    //    while keeping ALL stock Windows Hello / PIN / Password providers enabled under "Sign-in options".
+    let cp_reg = format!(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{OBUNTU_CP_CLSID}"
+    );
+    if win_ops::reg_query_sz(&cp_reg, "").is_some() {
+        set_preferred_logon_provider(OBUNTU_CP_CLSID);
+    }
+
     Ok(collect_lockscreen_status())
 }
 
@@ -382,8 +461,9 @@ pub fn greeter_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), 
             win_ops::reg_set_sz(&cp_reg, "", "ObuntuCredentialProvider")?;
             win_ops::reg_set_sz(&com_reg, "", &dll.display().to_string())?;
             win_ops::reg_set_sz(&com_reg, "ThreadingModel", "Apartment")?;
+            set_preferred_logon_provider(clsid);
             println!(
-                "[greeter] Registered experimental ObuntuCredentialProvider ({}) + applied clean Obuntu lock/logon styling (Windows Hello / PIN / Password preserved).",
+                "[greeter] Registered experimental ObuntuCredentialProvider ({}) + set as preferred LogonUI tile (Windows Hello / PIN / Password preserved under Sign-in options).",
                 dll.display()
             );
             Ok(())
@@ -395,6 +475,7 @@ pub fn greeter_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), 
             }
             win_ops::reg_delete_value(&cp_reg, "");
             win_ops::reg_delete_value(&com_reg, "");
+            set_preferred_logon_provider(STOCK_PASSWORD_CP_CLSID);
             println!("[greeter] Unregistered ObuntuCredentialProvider (stock LogonUI providers active).");
             Ok(())
         }

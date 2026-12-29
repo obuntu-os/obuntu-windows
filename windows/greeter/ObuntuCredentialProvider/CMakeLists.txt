@@ -19,4 +19,5 @@ target_link_libraries(ObuntuCredentialProvider PRIVATE
     secur32
     credui
     advapi32
+    gdi32
 )

@@ -497,6 +497,22 @@
       "type": "DWord",
       "value": 1,
       "description": "Disable Normandy/Shield studies"
+    },
+    {
+      "category": "dev_telemetry",
+      "path": "HKCU:\\Software\\Microsoft\\VisualStudio\\Telemetry",
+      "name": "TurnOffSwitch",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Visual Studio vctip.exe background telemetry daemon (~33 MB RAM)"
+    },
+    {
+      "category": "dev_telemetry",
+      "path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\VisualStudio\\Feedback",
+      "name": "DisableFeedbackDialog",
+      "type": "DWord",
+      "value": 1,
+      "description": "Disable Visual Studio background feedback/telemetry helper"
     }
   ],
   "cli_env_optouts": {

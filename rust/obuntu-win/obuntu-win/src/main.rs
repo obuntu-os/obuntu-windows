@@ -55,7 +55,7 @@ USAGE:
   obuntu-win sys status|audio|power|network [args...] [--json]
   obuntu-win bloat-audit [--json]
   obuntu-win boot-audit [--json]
-  obuntu-win boot-optimize [--dry-run] [--json]
+  obuntu-win boot-optimize [--no-fast-startup] [--dry-run] [--json]
   obuntu-win lockscreen status|apply [--theme <id>] [--dry-run] [--json]
   obuntu-win greeter status|apply|install-experimental|uninstall [--dry-run] [--json]
   obuntu-win startup list|disable <name>|enable <name>|prune-bloat [--dry-run] [--json]
@@ -702,7 +702,7 @@ fn main() {
         "boot-optimize" => {
             #[cfg(windows)]
             {
-                if let Err(e) = win_boot::boot_optimize_cli(dry_run, as_json) {
+                if let Err(e) = win_boot::boot_optimize_cli(&args, dry_run, as_json) {
                     eprintln!("boot-optimize error: {e}");
                     std::process::exit(1);
                 }
@@ -1435,7 +1435,7 @@ fn main() {
                     }
                 }
                 let _ = win_ops::run_privacy_and_hardening(false, dry_run);
-                let _ = win_boot::run_boot_optimize(dry_run);
+                let _ = win_boot::run_boot_optimize(dry_run, true);
                 let _ = win_ops::apply_theme(&theme_id, dry_run);
                 win_ops::install_obuntu_wallpapers_and_fonts(&theme_id, true, true, dry_run);
                 let _ = win_greeter::apply_obuntu_lockscreen(Some(&theme_id), dry_run);

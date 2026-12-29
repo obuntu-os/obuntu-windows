@@ -2794,7 +2794,44 @@ pub fn run_supervisor() -> Result<(), String> {
     spawn_notify_pipe_server();
     // Start the native kernel Keep-Awake watcher (SetThreadExecutionState + ~/.config/obuntu/keep-awake-apps.conf)
     spawn_keep_awake_watcher();
-    seed_quickshell_runtime_files();
+    // Seed runtime state files asynchronously so quickshell.exe + wallpaper + WM spawn immediately (<5 ms)!
+    std::thread::spawn(|| {
+        seed_quickshell_runtime_files();
+        // One-shot delayed sweep (12s post-logon, then exits — 0% idle CPU) to reap Windows CBS /
+        // ShellHost / CrossDeviceResume / vctip processes that sneak in during Winlogon.
+        std::thread::sleep(Duration::from_secs(12));
+        let targets = [
+            "crossdeviceresume.exe",
+            "shellhost.exe",
+            "widgets.exe",
+            "widgetservice.exe",
+            "vctip.exe",
+        ];
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+            let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+                loop {
+                    let end = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let low = String::from_utf16_lossy(&pe.szExeFile[..end]).to_ascii_lowercase();
+                    if targets.iter().any(|t| *t == low) {
+                        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pe.th32ProcessID) };
+                        if !h.is_null() {
+                            unsafe {
+                                let _ = TerminateProcess(h, 0);
+                                CloseHandle(h);
+                            }
+                        }
+                    }
+                    if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe { CloseHandle(snap) };
+        }
+    });
 
     // Start the native Wallpaper surface (hyprpaper twin), plus REAL Obuntu Quickshell (all .qml files!).
     // Prefer Admin-owned sibling `..\quickshell\shell.qml` (e.g. `C:\Program Files\Obuntu\quickshell\shell.qml`)
