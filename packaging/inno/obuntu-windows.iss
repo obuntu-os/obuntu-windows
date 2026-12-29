@@ -28,7 +28,7 @@
   #define MyInstallerPrefix "ObuntuWindows-Setup"
 #endif
 #ifndef MyAppGuid
-  #define MyAppGuid "{8F9D4A6B-3E2C-4C81-9E15-0B0A7C1D4E92}"
+  #define MyAppGuid "8F9D4A6B-3E2C-4C81-9E15-0B0A7C1D4E92"
 #endif
 #ifndef MyAppExeName
   #define MyAppExeName "obuntu-win.exe"

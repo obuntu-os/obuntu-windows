@@ -101,7 +101,7 @@ if (-not $SkipInstallerBuild) {
         "/DMyAppSupportURL=$($Brand.support_url)",
         "/DMyInstallDirName=$($Brand.install_dir_name)",
         "/DMyInstallerPrefix=$($Brand.installer_base_prefix)",
-        "/DMyAppGuid={$guidClean}",
+        "/DMyAppGuid=$guidClean",
         "/DMyAppExeName=$($Brand.primary_exe)",
         $IssPath
     )
@@ -123,7 +123,7 @@ if ($Sign) {
     $sig = Get-AuthenticodeSignature -FilePath $OutExe
     $SigStatus = "$($sig.Status) ($($sig.SignerCertificate.Subject))"
     if ($sig.Status -ne "Valid") {
-        throw "Authenticode signature verification failed on $OutExe: $($sig.Status)"
+        throw "Authenticode signature verification failed on ${OutExe}: $($sig.Status)"
     }
 }
 
