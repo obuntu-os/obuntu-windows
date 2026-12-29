@@ -239,7 +239,56 @@ pub fn apply_obuntu_lockscreen(theme_override: Option<&str>, dry_run: bool) -> R
         let _ = std::fs::copy(&effective_wp, oem_bg_dir.join("backgroundDefault.jpg"));
     }
 
+    // 5. Windows 11 Home ignores Enterprise-only Policies\Personalization\LockScreenImage and
+    //    PersonalizationCSP, falling back to solid black unless the official WinRT
+    //    Windows.System.UserProfile.LockScreen.SetImageFileAsync API is called.
+    //    That WinRT API delegates to SYSTEM task `\Microsoft\Windows\Shell\CreateObjectTask`,
+    //    so ensure it is enabled before calling SetImageFileAsync!
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("schtasks.exe")
+            .args([
+                "/Change",
+                "/TN",
+                r"\Microsoft\Windows\Shell\CreateObjectTask",
+                "/ENABLE",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    if effective_wp.is_file() {
+        apply_winrt_lockscreen_image(&effective_wp);
+    }
+
     Ok(collect_lockscreen_status())
+}
+
+/// Sets the per-user Windows 10/11 Lock Screen + LogonUI wallpaper via the official WinRT
+/// `Windows.System.UserProfile.LockScreen.SetImageFileAsync` API (works on Home, Pro & Enterprise).
+pub fn apply_winrt_lockscreen_image(image_path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let escaped = image_path.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+         $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]; \
+         $null = [Windows.System.UserProfile.LockScreen,Windows.System.UserProfile,ContentType=WindowsRuntime]; \
+         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
+         $asTaskAction  = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' }})[0]; \
+         $fOp = [Windows.Storage.StorageFile]::GetFileFromPathAsync('{escaped}'); \
+         $fTask = $asTaskGeneric.MakeGenericMethod([Windows.Storage.StorageFile]).Invoke($null, @($fOp)); \
+         $fTask.Wait(5000) | Out-Null; \
+         $file = $fTask.Result; \
+         $setOp = [Windows.System.UserProfile.LockScreen]::SetImageFileAsync($file); \
+         $setTask = $asTaskAction.Invoke($null, @($setOp)); \
+         $setTask.Wait(5000) | Out-Null"
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 }
 
 pub fn lockscreen_cli(args: &[String], dry_run: bool, as_json: bool) -> Result<(), String> {

@@ -2999,6 +2999,27 @@ fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
         "chromium" | "chromium-browser" => Some("Hibbiki.Chromium"),
         "signal" => Some("OpenWhisperSystems.Signal"),
         "slack" => Some("SlackTechnologies.Slack"),
+        "teams" | "ms-teams" | "microsoft-teams" | "teams-for-linux" => Some("Microsoft.Teams"),
+        "notion" => Some("Notion.Notion"),
+        "whatsapp" => Some("9NKSQGP7F2NH"),
+        "telegram" | "telegram-desktop" => Some("Telegram.TelegramDesktop"),
+        "zoom" => Some("Zoom.Zoom"),
+        "figma" => Some("Figma.Figma"),
+        "obsidian" => Some("Obsidian.Obsidian"),
+        "linear" => Some("Linear.Linear"),
+        "chatgpt" => Some("9NT1R1C2HH7J"),
+        "claude" => Some("Anthropic.Claude"),
+        "outlook" | "office" | "microsoft365" | "m365" => Some("Microsoft.Office"),
+        "thunderbird" => Some("Mozilla.Thunderbird"),
+        "libreoffice" => Some("TheDocumentFoundation.LibreOffice"),
+        "ghostty" | "noctty" => Some("AmanThanvi.noctty"),
+        "cursor" => Some("Anysphere.Cursor"),
+        "windsurf" => Some("Codeium.Windsurf"),
+        "gimp" => Some("GIMP.GIMP.3"),
+        "inkscape" => Some("Inkscape.Inkscape"),
+        "blender" => Some("BlenderFoundation.Blender"),
+        "postman" => Some("Postman.Postman"),
+        "btop" => Some("aristocratos.btop4win"),
         "dropbox" => Some("Dropbox.Dropbox"),
         "bitwarden" => Some("Bitwarden.Bitwarden"),
         "keepassxc" => Some("KeePassXCTeam.KeePassXC"),
@@ -3057,13 +3078,10 @@ fn handle_obuntu_install_item(args: &[String]) -> Result<(), String> {
     if item.is_empty() {
         return handle_obuntu_apps_setup();
     }
-    if item.eq_ignore_ascii_case("notion") {
-        return handle_obuntu_webapp(&["launch".into(), "notion".into()]);
-    }
-    let _ = win_ops::send_local_notification("App Store", &format!("Installing {item}…"), NotifyUrgency::Normal);
+    let _ = win_ops::send_local_notification("App Store", &format!("Installing native Windows app: {item}…"), NotifyUrgency::Normal);
     if let Some(wg_id) = map_obuntu_item_to_winget(item) {
         let cmd = format!(
-            "winget install --id {wg_id} --accept-package-agreements --accept-source-agreements"
+            "winget install --id {wg_id} -e --accept-package-agreements --accept-source-agreements"
         );
         spawn_terminal_cmd(&format!("Install {item}"), &cmd);
     } else {
@@ -3121,16 +3139,139 @@ fn handle_obuntu_deb_install(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Prefer installed native Windows applications over browser web-app wrappers whenever
+/// a native Windows client exists (e.g. Microsoft Teams, Notion, Slack, Discord, WhatsApp,
+/// Spotify, Telegram, Zoom, Figma, Claude Desktop, ChatGPT, Obsidian).
+fn try_launch_native_windows_app(app_key: &str) -> bool {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let pf = std::env::var("ProgramFiles").unwrap_or_default();
+    let la = std::path::PathBuf::from(&local);
+    let pfb = std::path::PathBuf::from(&pf);
+
+    let exe_candidates: Vec<std::path::PathBuf> = match app_key {
+        "teams" | "ms-teams" | "microsoft-teams" | "teams-for-linux" => vec![
+            la.join("Microsoft").join("WindowsApps").join("ms-teams.exe"),
+            la.join("Microsoft").join("Teams").join("current").join("Teams.exe"),
+        ],
+        "notion" => vec![
+            la.join("Programs").join("Notion").join("Notion.exe"),
+            pfb.join("Notion").join("Notion.exe"),
+        ],
+        "slack" => vec![
+            la.join("slack").join("slack.exe"),
+            la.join("Microsoft").join("WindowsApps").join("slack.exe"),
+            pfb.join("Slack").join("slack.exe"),
+        ],
+        "discord" => vec![
+            la.join("Discord").join("Update.exe"),
+        ],
+        "spotify" => vec![
+            la.join("Microsoft").join("WindowsApps").join("Spotify.exe"),
+            std::env::var("APPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("Spotify").join("Spotify.exe"))
+                .unwrap_or_default(),
+        ],
+        "telegram" | "telegram-desktop" => vec![
+            std::env::var("APPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("Telegram Desktop").join("Telegram.exe"))
+                .unwrap_or_default(),
+            la.join("Microsoft").join("WindowsApps").join("Telegram.exe"),
+        ],
+        "whatsapp" => vec![
+            la.join("Microsoft").join("WindowsApps").join("WhatsApp.exe"),
+        ],
+        "zoom" => vec![
+            std::env::var("APPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("Zoom").join("bin").join("Zoom.exe"))
+                .unwrap_or_default(),
+            pfb.join("Zoom").join("bin").join("Zoom.exe"),
+        ],
+        "figma" => vec![
+            la.join("Figma").join("Figma.exe"),
+        ],
+        "obsidian" => vec![
+            la.join("Programs").join("obsidian").join("Obsidian.exe"),
+            la.join("Obsidian").join("Obsidian.exe"),
+        ],
+        "claude" => vec![
+            la.join("AnthropicClaude").join("claude.exe"),
+            la.join("Programs").join("Claude").join("Claude.exe"),
+        ],
+        "chatgpt" => vec![
+            la.join("Microsoft").join("WindowsApps").join("ChatGPT.exe"),
+        ],
+        _ => Vec::new(),
+    };
+    for p in exe_candidates {
+        if p.is_file() {
+            if p.file_name().and_then(|n| n.to_str()) == Some("Update.exe") && app_key == "discord" {
+                if spawn_gui_detached(&p, &["--processStart", "Discord.exe"]) {
+                    return true;
+                }
+            } else if shell_execute_verb("open", &p.to_string_lossy(), "") {
+                return true;
+            }
+        }
+    }
+    // URI protocol fallback for MSIX Store native apps when alias isn't in WindowsApps
+    let uri = match app_key {
+        "teams" | "ms-teams" | "microsoft-teams" | "teams-for-linux" => Some("msteams:"),
+        "whatsapp" => Some("whatsapp:"),
+        "spotify" => Some("spotify:"),
+        "slack" => Some("slack:"),
+        "discord" => Some("discord:"),
+        "notion" => Some("notion:"),
+        "figma" => Some("figma:"),
+        "obsidian" => Some("obsidian:"),
+        "telegram" | "telegram-desktop" => Some("tg:"),
+        _ => None,
+    };
+    if let Some(u) = uri {
+        if shell_execute_verb("open", u, "") {
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_obuntu_webapp(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("menu");
     let target = args.get(1).map(String::as_str).unwrap_or("");
     let target_low = target.to_ascii_lowercase();
+
+    // On Windows, always prefer the native desktop app over a browser web-app wrapper!
+    if sub == "launch" && !target_low.is_empty() && !target_low.starts_with("http://") && !target_low.starts_with("https://") {
+        if try_launch_native_windows_app(&target_low) {
+            return Ok(());
+        }
+    }
+    if (sub == "install" || sub == "add") && !target_low.is_empty() {
+        if let Some(wg_id) = map_obuntu_item_to_winget(&target_low) {
+            let cmd = format!(
+                "winget install --id {wg_id} -e --accept-package-agreements --accept-source-agreements"
+            );
+            spawn_terminal_cmd(&format!("Install native {target}"), &cmd);
+            return Ok(());
+        }
+    }
+
     let url = match (sub, target_low.as_str()) {
         ("launch", "claude") => "https://claude.ai",
         ("launch", "chatgpt") => "https://chatgpt.com",
         ("launch", "notion") => "https://www.notion.so",
+        ("launch", "teams" | "ms-teams" | "microsoft-teams") => "https://teams.microsoft.com",
+        ("launch", "whatsapp") => "https://web.whatsapp.com",
+        ("launch", "slack") => "https://app.slack.com",
+        ("launch", "discord") => "https://discord.com/app",
+        ("launch", "spotify") => "https://open.spotify.com",
         ("launch", "gemini") => "https://gemini.google.com",
-        ("install-presets", _) => "https://www.microsoft365.com",
+        ("install-presets", _) => {
+            spawn_terminal_cmd(
+                "Install Native Windows Apps (winget)",
+                "echo Obuntu for Windows prefers native Windows apps over web apps! && echo Examples: && echo   winget install --id Microsoft.Teams -e && echo   winget install --id Notion.Notion -e && echo   winget install --id SlackTechnologies.Slack -e && echo   winget install --id Discord.Discord -e && echo   winget install --id Spotify.Spotify -e",
+            );
+            return Ok(());
+        }
         ("launch", other) if other.starts_with("http://") || other.starts_with("https://") => other,
         _ => "https://www.microsoft365.com",
     };

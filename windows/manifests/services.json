@@ -1144,7 +1144,6 @@
     "\\Microsoft\\Windows\\WwanSvc\\OobeDiscovery",
     "\\Microsoft\\Windows\\Application Experience\\SdbinstMergeDbTask",
     "\\Microsoft\\Windows\\PerfTrack\\BackgroundConfigSurveyor",
-    "\\Microsoft\\Windows\\Shell\\CreateObjectTask",
     "\\Microsoft\\Windows\\Shell\\ThemesSyncedImageDownload",
     "\\Microsoft\\Windows\\DeviceDirectoryClient\\RegisterDeviceAccountWithTransfer",
     "\\Microsoft\\Windows\\DeviceDirectoryClient\\RegisterUserDevice"
