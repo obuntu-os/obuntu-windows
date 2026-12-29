@@ -1043,16 +1043,34 @@ fn main() {
             }
         }
         "install" => {
-            let item = args.get(1).map(String::as_str).unwrap_or("");
+            let pause = args.iter().any(|a| a == "--pause");
+            let item = args
+                .iter()
+                .skip(1)
+                .find(|a| *a != "--pause")
+                .map(String::as_str)
+                .unwrap_or("");
             #[cfg(windows)]
             {
-                if let Err(e) = win_qml_bridge::install_native_app_cli(item) {
+                let res = win_qml_bridge::install_native_app_cli(item);
+                let ok = res.is_ok();
+                if let Err(e) = res {
                     eprintln!("error: {e}");
+                }
+                if pause {
+                    use std::io::Write;
+                    print!("\nPress Enter to close...");
+                    let _ = std::io::stdout().flush();
+                    let mut buf = String::new();
+                    let _ = std::io::stdin().read_line(&mut buf);
+                }
+                if !ok {
                     std::process::exit(1);
                 }
             }
             #[cfg(not(windows))]
             {
+                let _ = pause;
                 println!("[linux-dry-run] obuntu-win install '{item}' (native winget + direct HTTPS/GitHub fallback)");
             }
         }

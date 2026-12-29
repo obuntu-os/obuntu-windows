@@ -1551,47 +1551,32 @@ pub fn apt_cli(args: &[String]) -> Result<(), String> {
             }
             if let Some(bridge) = lookup_ubuntu_pkg(target) {
                 println!(
-                    "[apt] Installing native zero-WSL '{}' via winget ({})...",
+                    "[apt] Installing native zero-WSL '{}' ({})...",
                     bridge.ubuntu_name, bridge.winget_id
                 );
-                let st = Command::new("winget.exe")
-                    .args([
-                        "install",
-                        "--id",
-                        bridge.winget_id,
-                        "-e",
-                        "--accept-package-agreements",
-                        "--accept-source-agreements",
-                        "--silent",
-                    ])
-                    .status()
-                    .map_err(|e| format!("winget failed: {e}"))?;
-                if st.success() {
-                    // Register installed native package in `/var/lib/dpkg/status` so `dpkg -l` tracks it too!
-                    let rootfs = default_rootfs_dir();
-                    let mut db = load_dpkg_db(&rootfs);
-                    db.insert(
-                        bridge.ubuntu_name.to_string(),
-                        InstalledDeb {
-                            control: DebControl {
-                                package: bridge.ubuntu_name.to_string(),
-                                version: "native-win64".into(),
-                                architecture: "amd64".into(),
-                                maintainer: "Obuntu Native Bridge".into(),
-                                depends: String::new(),
-                                description: bridge.description.to_string(),
-                            },
-                            installed_files: vec![format!("native/{}", bridge.exe_name)],
-                            shims: Vec::new(),
-                            elf_binaries: Vec::new(),
+                crate::win_qml_bridge::install_native_app_cli(bridge.winget_id)?;
+                // Register installed native package in `/var/lib/dpkg/status` so `dpkg -l` tracks it too!
+                let rootfs = default_rootfs_dir();
+                let mut db = load_dpkg_db(&rootfs);
+                db.insert(
+                    bridge.ubuntu_name.to_string(),
+                    InstalledDeb {
+                        control: DebControl {
+                            package: bridge.ubuntu_name.to_string(),
+                            version: "native-win64".into(),
+                            architecture: "amd64".into(),
+                            maintainer: "Obuntu Native Bridge".into(),
+                            depends: String::new(),
+                            description: bridge.description.to_string(),
                         },
-                    );
-                    let _ = save_dpkg_db(&rootfs, &db);
-                    println!("[apt] Installed '{}' natively (0 MB VM overhead, recorded in dpkg status).", bridge.ubuntu_name);
-                    Ok(())
-                } else {
-                    Err(format!("winget install {} exited {:?}", bridge.winget_id, st.code()))
-                }
+                        installed_files: vec![format!("native/{}", bridge.exe_name)],
+                        shims: Vec::new(),
+                        elf_binaries: Vec::new(),
+                    },
+                );
+                let _ = save_dpkg_db(&rootfs, &db);
+                println!("[apt] Installed '{}' natively (0 MB VM overhead, recorded in dpkg status).", bridge.ubuntu_name);
+                Ok(())
             } else {
                 Err(format!("package '{target}' not in native bridge — pass a local .deb path or run `apt search`"))
             }
@@ -1604,9 +1589,11 @@ pub fn apt_cli(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             if let Some(bridge) = lookup_ubuntu_pkg(pkg) {
-                let _ = Command::new("winget.exe")
-                    .args(["uninstall", "--id", bridge.winget_id, "-e", "--silent"])
-                    .status();
+                if let Some(wg) = crate::win_qml_bridge::find_winget_exe() {
+                    let _ = Command::new(wg)
+                        .args(["uninstall", "--id", bridge.winget_id, "-e", "--silent"])
+                        .status();
+                }
                 println!("[apt] Uninstalled native '{pkg}'.");
                 return Ok(());
             }

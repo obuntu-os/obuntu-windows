@@ -2518,29 +2518,11 @@ pub fn select_browser(choice: &str, install_if_missing: bool, purge_edge_after: 
             })
         } else if install_if_missing {
             if dry_run {
-                println!("[dry-run] Would install {} via winget ({})", spec.name, spec.winget_id);
+                println!("[dry-run] Would install {} via Obuntu native installer ({})", spec.name, spec.winget_id);
                 return Ok(None);
             }
-            println!("[browser] Installing {} via winget ({})...", spec.name, spec.winget_id);
-            let out = Command::new("winget.exe")
-                .args([
-                    "install",
-                    "--id",
-                    spec.winget_id,
-                    "-e",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--silent",
-                ])
-                .output()
-                .map_err(|e| format!("failed to run winget: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "winget install {} failed (exit {:?})",
-                    spec.winget_id,
-                    out.status.code()
-                ));
-            }
+            println!("[browser] Installing {} natively ({})...", spec.name, spec.winget_id);
+            crate::win_qml_bridge::install_native_app_cli(spec.id)?;
             find_installed_exe(spec).map(|exe| ActiveBrowser {
                 id: spec.id.into(),
                 name: spec.name.into(),

@@ -2980,9 +2980,11 @@ fn handle_obuntu_win_tool(args: &[String]) -> Result<(), String> {
 
 fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
     match item.to_ascii_lowercase().as_str() {
-        "zen" => Some("Zen-Team.Zen-Browser"),
+        "zen" | "zen-browser" => Some("Zen-Team.Zen-Browser"),
         "firefox" => Some("Mozilla.Firefox"),
-        "brave" => Some("Brave.Brave"),
+        "brave" | "brave-browser" => Some("Brave.Brave"),
+        "librewolf" => Some("LibreWolf.LibreWolf"),
+        "vivaldi" => Some("Vivaldi.Vivaldi"),
         "google-chrome" | "chrome" => Some("Google.Chrome"),
         "chromium" | "chromium-browser" => Some("Hibbiki.Chromium"),
         "signal" => Some("OpenWhisperSystems.Signal"),
@@ -3000,6 +3002,7 @@ fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
         "outlook" | "office" | "microsoft365" | "m365" => Some("Microsoft.Office"),
         "thunderbird" => Some("Mozilla.Thunderbird"),
         "libreoffice" => Some("TheDocumentFoundation.LibreOffice"),
+        "remmina" => Some("RustDesk.RustDesk"),
         "ghostty" | "noctty" => Some("AmanThanvi.noctty"),
         "cursor" => Some("Anysphere.Cursor"),
         "windsurf" => Some("Codeium.Windsurf"),
@@ -3023,19 +3026,36 @@ fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
         "openjdk-21-jdk" | "java" => Some("EclipseAdoptium.Temurin.21.JDK"),
         "clang" | "llvm" => Some("LLVM.LLVM"),
         "dotnet" => Some("Microsoft.DotNet.SDK.9"),
+        "ruby" => Some("RubyInstallerTeam.RubyWithDevKit.3.3"),
+        "php" => Some("PHP.PHP.8.4"),
         "bun" => Some("Oven-sh.Bun"),
         "deno" => Some("DenoLand.Deno"),
+        "mise" => Some("jdx.mise"),
+        "elixir" => Some("ElixirLang.Elixir"),
         "zig" => Some("zig.zig"),
+        "ocaml" => Some("OCaml.opam"),
+        "clojure" => Some("Clojure.Clojure"),
+        "scala" => Some("VirtusLab.ScalaCLI"),
+        "kotlin" => Some("JetBrains.Kotlin"),
         "gh" => Some("GitHub.cli"),
         "docker.io" | "docker" => Some("Docker.DockerDesktop"),
         "podman" => Some("RedHat.Podman-Desktop"),
+        "qemu-kvm" | "qemu" => Some("SoftwareFreedomConservancy.QEMU"),
+        "postgresql-client" | "postgres" | "postgresql" => Some("PostgreSQL.PostgreSQL.17"),
+        "redis-tools" | "redis" => Some("Redis.RedisInsight"),
         "steam" => Some("Valve.Steam"),
+        "lutris" => Some("Playnite.Playnite"),
+        "heroic" => Some("HeroicGamesLauncher.HeroicGamesLauncher"),
+        "retroarch" => Some("Libretro.RetroArch"),
+        "minecraft" => Some("Mojang.MinecraftLauncher"),
+        "moonlight" => Some("MoonlightGameStreamingProject.Moonlight"),
+        "sunshine" => Some("LizardByte.Sunshine"),
+        "geforce-now" => Some("Nvidia.GeForceNow"),
+        "xbox-cloud" | "xbox" => Some("9MV0B5HZVK9Z"),
         "discord" => Some("Discord.Discord"),
         "vlc" => Some("VideoLAN.VLC"),
         "spotify" => Some("Spotify.Spotify"),
         "obs-studio" | "obs" => Some("OBSProject.OBSStudio"),
-        "retroarch" => Some("Libretro.RetroArch"),
-        "heroic" => Some("HeroicGamesLauncher.HeroicGamesLauncher"),
         "ollama" => Some("Ollama.Ollama"),
         "git" => Some("Git.Git"),
         "tailscale" => Some("Tailscale.Tailscale"),
@@ -3044,21 +3064,49 @@ fn map_obuntu_item_to_winget(item: &str) -> Option<&'static str> {
     }
 }
 
-fn spawn_terminal_cmd(title: &str, cmd_str: &str) {
+/// Launches an executable with exact Win32 argv directly inside the user's preferred terminal
+/// (Ghostty -> resolved full-path Windows Terminal `wt.exe --` -> direct `CREATE_NEW_CONSOLE`),
+/// completely bypassing `cmd.exe /K` quote-stripping and `\"` mangling on paths with spaces
+/// such as `C:\Program Files\Obuntu\bin\obuntu-win.exe`!
+fn spawn_terminal_argv(title: &str, exe: &std::path::Path, args: &[&str]) {
+    let exe_str = exe.to_string_lossy().to_string();
     let pref = preferred_terminal_mode();
     if matches!(pref.as_str(), "ghostty" | "noctty" | "ghostwin") {
         if let Some(gexe) = find_ghostty_exe() {
-            if spawn_gui_detached(&gexe, &["-e", "cmd.exe", "/K", cmd_str]) {
+            let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 2);
+            argv.push("-e");
+            argv.push(&exe_str);
+            argv.extend_from_slice(args);
+            if spawn_gui_detached(&gexe, &argv) {
                 return;
             }
         }
     }
-    if !spawn_gui_detached(
-        std::path::Path::new("wt.exe"),
-        &["--title", title, "cmd.exe", "/K", cmd_str],
-    ) {
-        let _ = Command::new("cmd.exe").args(["/C", "start", title, "cmd.exe", "/K", cmd_str]).spawn();
+    if let Some(wt) = find_wt_exe() {
+        let mut argv: Vec<&str> = Vec::with_capacity(args.len() + 4);
+        argv.push("--title");
+        argv.push(title);
+        argv.push("--");
+        argv.push(&exe_str);
+        argv.extend_from_slice(args);
+        if spawn_gui_detached(&wt, &argv) {
+            return;
+        }
     }
+    // Direct native console window fallback (exact Win32 argv, zero cmd.exe middleman!)
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let _ = Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn();
+}
+
+fn spawn_terminal_cmd(title: &str, ps_script: &str) {
+    spawn_terminal_argv(
+        title,
+        std::path::Path::new("powershell.exe"),
+        &["-NoProfile", "-NoExit", "-Command", ps_script],
+    );
 }
 
 /// Resolves `winget.exe` reliably even from elevated `C:\Windows\System32>` shells where
@@ -3132,10 +3180,24 @@ fn map_direct_native_source(item_low: &str) -> Option<DirectNativeSource> {
         "ghostty" | "noctty" => Some(DirectNativeSource::GithubRelease { repo: "amanthanvi/noctty" }),
         "ghostwin" => Some(DirectNativeSource::GithubRelease { repo: "shiweis/ghostwin" }),
         "flea" => Some(DirectNativeSource::GithubRelease { repo: "obuntu-os/flea" }),
-        "zen" => Some(DirectNativeSource::GithubRelease { repo: "zen-browser/desktop" }),
+        "zen" | "zen-browser" => Some(DirectNativeSource::GithubRelease { repo: "zen-browser/desktop" }),
+        "t3-code" => Some(DirectNativeSource::GithubRelease { repo: "pingdotgg/t3code" }),
+        "openwhispr" | "whisper" => Some(DirectNativeSource::GithubRelease { repo: "HeroTools/open-whispr" }),
         "obsidian" => Some(DirectNativeSource::GithubRelease { repo: "obsidianmd/obsidian-releases" }),
         "btop" => Some(DirectNativeSource::GithubRelease { repo: "aristocratos/btop4win" }),
         "git" => Some(DirectNativeSource::GithubRelease { repo: "git-for-windows/git" }),
+        "remmina" => Some(DirectNativeSource::GithubRelease { repo: "rustdesk/rustdesk" }),
+        "moonlight" => Some(DirectNativeSource::GithubRelease { repo: "moonlight-stream/moonlight-qt" }),
+        "sunshine" => Some(DirectNativeSource::GithubRelease { repo: "LizardByte/Sunshine" }),
+        "heroic" => Some(DirectNativeSource::GithubRelease { repo: "Heroic-Games-Launcher/HeroicGamesLauncher" }),
+        "lutris" => Some(DirectNativeSource::GithubRelease { repo: "JosefNemec/Playnite" }),
+        "zed" => Some(DirectNativeSource::GithubRelease { repo: "zed-industries/zed" }),
+        "neovim" | "nvim" => Some(DirectNativeSource::GithubRelease { repo: "neovim/neovim" }),
+        "helix" => Some(DirectNativeSource::GithubRelease { repo: "helix-editor/helix" }),
+        "gh" => Some(DirectNativeSource::GithubRelease { repo: "cli/cli" }),
+        "mise" => Some(DirectNativeSource::GithubRelease { repo: "jdx/mise" }),
+        "bitwarden" => Some(DirectNativeSource::GithubRelease { repo: "bitwarden/clients" }),
+        "keepassxc" => Some(DirectNativeSource::GithubRelease { repo: "keepassxreboot/keepassxc" }),
         "teams" | "ms-teams" | "microsoft-teams" | "teams-for-linux" => Some(DirectNativeSource::Url {
             url: "https://go.microsoft.com/fwlink/?linkid=2196106",
             filename: "teamsbootstrapper.exe",
@@ -3181,10 +3243,30 @@ fn map_direct_native_source(item_low: &str) -> Option<DirectNativeSource> {
             filename: "FirefoxSetup.exe",
             args: &["/S"],
         }),
-        "brave" => Some(DirectNativeSource::Url {
+        "brave" | "brave-browser" => Some(DirectNativeSource::Url {
             url: "https://laptop-updates.brave.com/latest/winx64",
             filename: "BraveBrowserSetup.exe",
-            args: &["--silent", "--install"],
+            args: &[],
+        }),
+        "google-chrome" | "chrome" => Some(DirectNativeSource::Url {
+            url: "https://dl.google.com/chrome/install/latest/chrome_installer.exe",
+            filename: "ChromeSetup.exe",
+            args: &["/silent", "/install"],
+        }),
+        "steam" => Some(DirectNativeSource::Url {
+            url: "https://cdn.fastly.steamstatic.com/client/installer/SteamSetup.exe",
+            filename: "SteamSetup.exe",
+            args: &["/S"],
+        }),
+        "signal" => Some(DirectNativeSource::Url {
+            url: "https://updates.signal.org/desktop/signal-desktop-win-x64-latest.exe",
+            filename: "SignalSetup.exe",
+            args: &["/S"],
+        }),
+        "tailscale" => Some(DirectNativeSource::Url {
+            url: "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe",
+            filename: "tailscale-setup.exe",
+            args: &["/quiet"],
         }),
         "ollama" => Some(DirectNativeSource::Url {
             url: "https://ollama.com/download/OllamaSetup.exe",
@@ -3337,15 +3419,54 @@ fn install_from_direct_url(url: &str, filename: &str, args: &[&str]) -> Result<(
     Ok(())
 }
 
+/// Winget exit codes that mean the app is already installed or succeeded cleanly.
+fn is_winget_install_ok(code: Option<i32>) -> bool {
+    matches!(
+        code,
+        Some(0)
+            | Some(-1978335189) // 0x8A15002B APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE (already up to date)
+            | Some(-1978335135) // 0x8A150061 APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED
+            | Some(-1978335216) // 0x8A150010 APPINSTALLER_CLI_ERROR_NO_APPLICABLE_UPDATE
+    )
+}
+
+/// Ensures `%LOCALAPPDATA%\Microsoft\WindowsApps` is present in User `PATH` whenever `winget.exe`
+/// or `wt.exe` exists there, so typing `winget` or `wt` directly in terminals never fails.
+fn ensure_windowsapps_in_user_path() {
+    let Ok(la) = std::env::var("LOCALAPPDATA") else { return };
+    let winapps = std::path::PathBuf::from(&la)
+        .join("Microsoft")
+        .join("WindowsApps");
+    if !winapps.join("winget.exe").exists() && !winapps.join("wt.exe").exists() {
+        return;
+    }
+    let dir_str = winapps.to_string_lossy().to_string();
+    let cur = crate::win_ops::reg_query_sz(r"HKCU\Environment", "Path").unwrap_or_default();
+    let already = cur
+        .split(';')
+        .any(|p| p.trim().trim_end_matches('\\').eq_ignore_ascii_case(dir_str.trim_end_matches('\\')));
+    if !already {
+        let next = if cur.trim().is_empty() {
+            dir_str
+        } else {
+            format!("{};{dir_str}", cur.trim_end_matches(';'))
+        };
+        let _ = crate::win_ops::reg_set_sz(r"HKCU\Environment", "Path", &next);
+    }
+}
+
 /// Unified native Windows CLI installer (`obuntu-win install <app|winget-id|owner/repo>`):
-/// 1. Prefers resolved `winget.exe` full path (auto-bootstrapping AppInstaller if missing)
-/// 2. Falls back seamlessly to our built-in direct HTTPS / GitHub Releases native installer
-///    so apps NEVER fail with `'winget' is not recognized` and ALWAYS prefer native Windows apps!
+/// 1. Handles built-in Windows/Obuntu features & Python/Node CLI tools cleanly
+/// 2. Prefers resolved `winget.exe` full path with exact `--source` (`winget` vs `msstore`)
+///    and already-installed exit-code recognition (auto-bootstrapping AppInstaller if missing)
+/// 3. Falls back seamlessly to our built-in direct HTTPS / GitHub Releases native installer
+///    so apps NEVER fail with `'winget' is not recognized` or `cmd.exe` quote errors!
 pub fn install_native_app_cli(raw_item: &str) -> Result<(), String> {
     let item = raw_item.trim();
     if item.is_empty() {
         return Err("usage: obuntu-win install <app|winget-id|github-owner/repo>".into());
     }
+    ensure_windowsapps_in_user_path();
     if item.eq_ignore_ascii_case("--bootstrap-winget") {
         return match bootstrap_winget() {
             Some(p) => {
@@ -3356,6 +3477,72 @@ pub fn install_native_app_cli(raw_item: &str) -> Result<(), String> {
         };
     }
     let low = item.to_ascii_lowercase();
+
+    // Built-in Obuntu for Windows equivalents (already active natively — never error!)
+    match low.as_str() {
+        "aide" | "lynis" => {
+            println!("[install] Obuntu for Windows already provides native security auditing & integrity protection via Windows Defender + `obuntu-win audit`.");
+            return Ok(());
+        }
+        "usbguard" => {
+            println!("[install] Obuntu for Windows includes native USB device protection via `obuntu-win usb` + Defender Device Control.");
+            return Ok(());
+        }
+        "hyprscrolling" => {
+            println!("[install] Window tiling, layouts, and scrolling workspaces are already built into `obuntu-win-wm`.");
+            return Ok(());
+        }
+        "obuntu-console" | "obuntu-gliff" => {
+            println!("[install] '{item}' is already built into Obuntu for Windows (`obuntu-win terminal` / `obuntu-win-shell`).");
+            return Ok(());
+        }
+        "aider" | "ansible" => {
+            let pkg = if low == "aider" { "aider-chat" } else { "ansible" };
+            println!("[install] Installing '{pkg}' via uv / pip...");
+            if Command::new("uv.exe")
+                .args(["tool", "install", pkg])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                println!("[install] Installed '{pkg}' via uv.");
+                return Ok(());
+            }
+            if Command::new("py.exe")
+                .args(["-m", "pip", "install", "--user", pkg])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+                || Command::new("python.exe")
+                    .args(["-m", "pip", "install", "--user", pkg])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            {
+                println!("[install] Installed '{pkg}' via pip.");
+                return Ok(());
+            }
+            println!("[install] uv/pip not found yet — installing uv first...");
+            let _ = install_native_app_cli("python-uv");
+            return Err(format!("uv was installed; re-run `obuntu-win install {low}` in a new terminal to finish installing {pkg}."));
+        }
+        "pi-agent" => {
+            println!("[install] Installing Pi Agent (@mariozechner/pi-coding-agent) via npm...");
+            if Command::new("npm.cmd")
+                .args(["install", "-g", "@mariozechner/pi-coding-agent"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                println!("[install] Installed Pi Agent cleanly via npm.");
+                return Ok(());
+            }
+            println!("[install] Node.js/npm not found yet — installing Node.js LTS first...");
+            let _ = install_native_app_cli("node");
+            return Err("Node.js LTS was installed; re-run `obuntu-win install pi-agent` in a new terminal.".into());
+        }
+        _ => {}
+    }
 
     // Direct GitHub owner/repo shorthand (e.g. `obuntu-win install amanthanvi/noctty`)
     if item.contains('/') && !item.contains(' ') && !item.starts_with("http") {
@@ -3372,21 +3559,41 @@ pub fn install_native_app_cli(raw_item: &str) -> Result<(), String> {
     });
     if let Some(id) = wg_id {
         if let Some(wg_exe) = find_winget_exe().or_else(bootstrap_winget) {
-            println!("[install] Installing native Windows app '{id}' via {}...", wg_exe.display());
-            let st = Command::new(&wg_exe)
-                .args([
-                    "install",
-                    "--id",
-                    id,
-                    "-e",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                ])
-                .status();
-            if let Ok(s) = st {
-                if s.success() {
-                    println!("[install] Installed '{id}' cleanly via winget.");
+            let is_msstore = !id.contains('.') && id.len() == 12 && id.chars().all(|c| c.is_ascii_alphanumeric());
+            let source = if is_msstore { "msstore" } else { "winget" };
+            println!(
+                "[install] Installing native Windows app '{id}' via {} (source={source})...",
+                wg_exe.display()
+            );
+            let run_wg = || {
+                Command::new(&wg_exe)
+                    .args([
+                        "install",
+                        "--id",
+                        id,
+                        "-e",
+                        "--source",
+                        source,
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                    ])
+                    .status()
+            };
+            if let Ok(s) = run_wg() {
+                if is_winget_install_ok(s.code()) {
+                    println!("[install] '{id}' is installed and ready.");
                     return Ok(());
+                }
+                // Refresh winget source index once on failure and retry before direct fallback
+                println!("[install] Refreshing winget source index and retrying '{id}'...");
+                let _ = Command::new(&wg_exe)
+                    .args(["source", "update", "--accept-source-agreements"])
+                    .status();
+                if let Ok(s2) = run_wg() {
+                    if is_winget_install_ok(s2.code()) {
+                        println!("[install] '{id}' is installed and ready.");
+                        return Ok(());
+                    }
                 }
             }
             println!("[install] winget install did not complete; trying Obuntu direct native installer...");
@@ -3414,7 +3621,8 @@ pub fn install_native_app_cli(raw_item: &str) -> Result<(), String> {
             ])
             .status()
             .map_err(|e| format!("winget failed: {e}"))?;
-        if st.success() {
+        if is_winget_install_ok(st.code()) {
+            println!("[install] '{item}' is installed and ready.");
             return Ok(());
         }
     }
@@ -3435,10 +3643,8 @@ fn handle_obuntu_install_item(args: &[String]) -> Result<(), String> {
         NotifyUrgency::Normal,
     );
     let self_exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "obuntu-win.exe".into());
-    let cmd = format!("\"{self_exe}\" install {}", quote_win_arg(item));
-    spawn_terminal_cmd(&format!("Install {item}"), &cmd);
+        .unwrap_or_else(|_| obuntu_win_core::theme::default_bin_dir().join("obuntu-win.exe"));
+    spawn_terminal_argv(&format!("Install {item}"), &self_exe, &["install", item, "--pause"]);
     Ok(())
 }
 
@@ -3446,13 +3652,14 @@ fn handle_obuntu_pkg(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("interactive-install");
     match sub {
         "interactive-install" | "store" => {
-            let self_exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "obuntu-win.exe".into());
-            let cmd = format!(
-                "echo Obuntu Native App Installer (winget + direct GitHub/vendor fallback) && echo Examples: && echo   \"{self_exe}\" install teams && echo   \"{self_exe}\" install notion && echo   \"{self_exe}\" install ghostty && echo   \"{self_exe}\" install owner/repo"
-            );
-            spawn_terminal_cmd("Obuntu App Store", &cmd);
+            let ps = "Write-Host 'Obuntu Native App Installer (winget + direct GitHub/vendor fallback)' -ForegroundColor Cyan; \
+                      Write-Host 'Examples:'; \
+                      Write-Host '  obuntu-win install brave'; \
+                      Write-Host '  obuntu-win install teams'; \
+                      Write-Host '  obuntu-win install notion'; \
+                      Write-Host '  obuntu-win install ghostty'; \
+                      Write-Host '  obuntu-win install owner/repo'";
+            spawn_terminal_cmd("Obuntu App Store", ps);
             Ok(())
         }
         "search" => {
@@ -3483,15 +3690,14 @@ fn handle_obuntu_apps_setup() -> Result<(), String> {
 }
 
 fn handle_obuntu_deb_install(args: &[String]) -> Result<(), String> {
+    let self_exe = std::env::current_exe()
+        .unwrap_or_else(|_| obuntu_win_core::theme::default_bin_dir().join("obuntu-win.exe"));
     if let Some(deb) = args.first().filter(|s| !s.is_empty()) {
-        spawn_terminal_cmd(
-            "Install .deb Package",
-            &format!("obuntu-win dpkg -i \"{deb}\""),
-        );
+        spawn_terminal_argv("Install .deb Package", &self_exe, &["dpkg", "-i", deb]);
     } else {
         spawn_terminal_cmd(
             "Install .deb Package (Zero-WSL)",
-            "echo Drag or enter a .deb path to install natively via Obuntu zero-VM dpkg: && echo   obuntu-win dpkg -i C:\\path\\to\\package.deb",
+            "Write-Host 'Install a .deb package natively via Obuntu zero-VM dpkg:' -ForegroundColor Cyan; Write-Host '  obuntu-win dpkg -i C:\\path\\to\\package.deb'",
         );
     }
     Ok(())
@@ -3618,14 +3824,16 @@ fn handle_obuntu_webapp(args: &[String]) -> Result<(), String> {
         ("launch", "spotify") => "https://open.spotify.com",
         ("launch", "gemini") => "https://gemini.google.com",
         ("install-presets", _) => {
-            let self_exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "obuntu-win.exe".into());
             spawn_terminal_cmd(
                 "Install Native Windows Apps",
-                &format!(
-                    "echo Obuntu for Windows installs native Windows apps (winget + direct fallback): && echo   \"{self_exe}\" install teams && echo   \"{self_exe}\" install notion && echo   \"{self_exe}\" install slack && echo   \"{self_exe}\" install discord && echo   \"{self_exe}\" install spotify && echo   \"{self_exe}\" install ghostty"
-                ),
+                "Write-Host 'Obuntu for Windows installs native Windows apps (winget + direct fallback):' -ForegroundColor Cyan; \
+                 Write-Host '  obuntu-win install brave'; \
+                 Write-Host '  obuntu-win install teams'; \
+                 Write-Host '  obuntu-win install notion'; \
+                 Write-Host '  obuntu-win install slack'; \
+                 Write-Host '  obuntu-win install discord'; \
+                 Write-Host '  obuntu-win install spotify'; \
+                 Write-Host '  obuntu-win install ghostty'",
             );
             return Ok(());
         }
