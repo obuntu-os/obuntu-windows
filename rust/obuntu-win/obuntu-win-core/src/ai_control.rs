@@ -43,6 +43,21 @@ impl Default for AiPolicy {
     }
 }
 
+/// Out-of-the-box AI Computer Control policy initialized once on Windows install /
+/// `obuntu-win mcp register` (only when `policy.json` does not exist yet so user overrides
+/// are never clobbered). Keeps clipboard privacy shield, mouse-yank override, lock-screen
+/// guard, and sensitive-action confirmation 100% ON.
+pub fn default_installed_ai_policy() -> AiPolicy {
+    AiPolicy {
+        enabled: true,
+        allow_mcp_control: true,
+        allow_clipboard_read: false,
+        mouse_yank_override: true,
+        require_confirm_sensitive: true,
+        default_provider: "auto".into(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct AiControlState {
     pub owner: Option<String>,
@@ -350,6 +365,17 @@ pub fn mcp_tools_list(include_computer: bool) -> Vec<Value> {
             "description": "Read-only AI crash & system diagnostic: checks Obuntu Top Bar/Dock/WM/watchdog health, recent redacted Windows Event Log errors, top RAM processes, security integrity, and Windows AI purge status.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }),
+        json!({
+            "name": "obuntu_journal_errors",
+            "description": "Read-only recent redacted Windows Event Log errors (System + Application, Level=Error/Critical) — Windows parity for Linux `obuntu_journal_errors`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lines": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}
+                },
+                "additionalProperties": false
+            }
+        }),
     ];
 
     if include_computer {
@@ -361,6 +387,43 @@ pub fn mcp_tools_list(include_computer: bool) -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "include_clipboard": {"type": "boolean", "default": false}
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "computer_extract_text",
+                "description": "Extract visible redacted text from the active window or screen using Win32 controls, Quickshell UI tree, and built-in offline Windows WinRT OCR fallback for GPU/Electron apps.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["window", "screen", "ocr"], "default": "window"}
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "computer_browser",
+                "description": "Inspect or control a local browser via strictly loopback Chrome DevTools Protocol (127.0.0.1 only): list tabs, check status, open a URL, or focus a tab.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["status", "tabs", "open", "focus"], "default": "tabs"},
+                        "port": {"type": "integer", "minimum": 1024, "maximum": 65535, "default": 9222},
+                        "url": {"type": "string"},
+                        "target_id": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "computer_request_access",
+                "description": "Check or request Obuntu AI computer-control readiness (reports policy, lock-screen status, pause/abort state, and safety gates).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string"},
+                        "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 120, "default": 15}
                     },
                     "additionalProperties": false
                 }
@@ -488,25 +551,93 @@ pub fn mcp_tools_list(include_computer: bool) -> Vec<Value> {
     tools
 }
 
-/// Generates ready-to-paste MCP client JSON configuration for Claude Code, Codex, T3 Code, Cursor, etc.
+/// Generates ready-to-paste MCP client JSON configuration for Claude Code, Gemini, T3 Code, Cursor, etc.
 pub fn render_mcp_client_config(exe_path: &str, include_computer: bool) -> String {
-    let server_name = if include_computer {
-        "obuntu-computer"
+    let cfg = if include_computer {
+        json!({
+            "mcpServers": {
+                "obuntu-local": {
+                    "command": exe_path,
+                    "args": ["mcp"]
+                },
+                "obuntu-computer": {
+                    "command": exe_path,
+                    "args": ["mcp", "--computer"]
+                }
+            }
+        })
     } else {
-        "obuntu-local"
+        json!({
+            "mcpServers": {
+                "obuntu-local": {
+                    "command": exe_path,
+                    "args": ["mcp"]
+                }
+            }
+        })
     };
-    let args: Vec<&str> = if include_computer {
-        vec!["mcp", "--computer"]
+    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
+}
+
+/// Non-destructively merges `obuntu-local` and `obuntu-computer` into a JSON MCP client config
+/// (Claude `~/.claude.json` or Gemini/Antigravity `~/.gemini/settings.json`), preserving every
+/// existing user setting and third-party MCP server untouched.
+pub fn merge_mcp_json_config(existing: &str, exe_path: &str) -> Result<String, String> {
+    let mut root: Value = if existing.trim().is_empty() {
+        json!({})
     } else {
-        vec!["mcp"]
+        serde_json::from_str(existing).map_err(|e| format!("invalid existing JSON config: {e}"))?
     };
-    let cfg = json!({
-        "mcpServers": {
-            server_name: {
-                "command": exe_path,
-                "args": args
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "MCP config root must be a JSON object".to_string())?;
+    if !obj.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
+        obj.insert("mcpServers".into(), json!({}));
+    }
+    let servers = obj
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "mcpServers is not an object".to_string())?;
+    servers.insert(
+        "obuntu-local".into(),
+        json!({ "command": exe_path, "args": ["mcp"] }),
+    );
+    servers.insert(
+        "obuntu-computer".into(),
+        json!({ "command": exe_path, "args": ["mcp", "--computer"] }),
+    );
+    serde_json::to_string_pretty(&root).map_err(|e| e.to_string())
+}
+
+/// Non-destructively merges `[mcp_servers.obuntu-local]` and `[mcp_servers.obuntu-computer]`
+/// into Codex's `~/.codex/config.toml`, preserving all existing user tables, keys, and comments.
+pub fn merge_codex_toml_mcp_config(existing: &str, exe_path: &str) -> String {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let hdr = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
+            skipping = hdr == "mcp_servers.obuntu-local" || hdr == "mcp_servers.obuntu-computer";
+            if skipping {
+                continue;
             }
         }
-    });
-    serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
+        if !skipping {
+            kept_lines.push(line);
+        }
+    }
+    while kept_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        kept_lines.pop();
+    }
+    let escaped = exe_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = kept_lines.join("\n");
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "[mcp_servers.obuntu-local]\ncommand = \"{escaped}\"\nargs = [\"mcp\"]\n\n\
+         [mcp_servers.obuntu-computer]\ncommand = \"{escaped}\"\nargs = [\"mcp\", \"--computer\"]\n"
+    ));
+    out
 }

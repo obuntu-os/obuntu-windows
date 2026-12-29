@@ -365,10 +365,46 @@ fn ai_control_policy_mcp_schemas_and_windows_ai_purge_guards_hold() {
     // MCP schemas & client config
     let ro = mcp_tools_list(false);
     let cu = mcp_tools_list(true);
-    assert_eq!(ro.len(), 8);
-    assert!(cu.len() >= 19);
-    let cfg = render_mcp_client_config(r"C:\Users\You\AppData\Local\Obuntu\bin\obuntu-win.exe", true);
+    assert_eq!(ro.len(), 9);
+    assert!(cu.len() >= 23);
+    assert!(ro.iter().any(|t| t["name"] == "obuntu_journal_errors"));
+    assert!(cu.iter().any(|t| t["name"] == "computer_extract_text"));
+    assert!(cu.iter().any(|t| t["name"] == "computer_browser"));
+    assert!(cu.iter().any(|t| t["name"] == "computer_request_access"));
+
+    let exe = r"C:\Program Files\Obuntu\bin\obuntu-win.exe";
+    let cfg = render_mcp_client_config(exe, true);
+    assert!(cfg.contains("obuntu-local"));
     assert!(cfg.contains("obuntu-computer"));
+
+    // Non-destructive JSON MCP registration (Claude / Gemini) preserves existing entries
+    let existing_json = r#"{"security":{"auth":{"selectedType":"oauth-personal"}},"mcpServers":{"custom":{"command":"foo","args":[]}}}"#;
+    let merged_json = crate::ai_control::merge_mcp_json_config(existing_json, exe).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&merged_json).unwrap();
+    assert_eq!(parsed["security"]["auth"]["selectedType"], "oauth-personal");
+    assert_eq!(parsed["mcpServers"]["custom"]["command"], "foo");
+    assert_eq!(parsed["mcpServers"]["obuntu-local"]["command"], exe);
+    assert_eq!(parsed["mcpServers"]["obuntu-computer"]["args"][1], "--computer");
+
+    // Non-destructive TOML MCP registration (Codex) preserves other tables & is idempotent
+    let existing_toml = "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    let merged_toml = crate::ai_control::merge_codex_toml_mcp_config(existing_toml, exe);
+    assert!(merged_toml.contains("model = \"gpt-5\""));
+    assert!(merged_toml.contains("[mcp_servers.other]"));
+    assert!(merged_toml.contains("[mcp_servers.obuntu-local]"));
+    assert!(merged_toml.contains("[mcp_servers.obuntu-computer]"));
+    assert!(merged_toml.contains(r"C:\\Program Files\\Obuntu\\bin\\obuntu-win.exe"));
+    let merged_toml_2 = crate::ai_control::merge_codex_toml_mcp_config(&merged_toml, exe);
+    assert_eq!(merged_toml_2.matches("[mcp_servers.obuntu-local]").count(), 1);
+    assert_eq!(merged_toml_2.matches("[mcp_servers.obuntu-computer]").count(), 1);
+
+    // Installed default policy enables MCP control while keeping all safety shields active
+    let inst_pol = crate::ai_control::default_installed_ai_policy();
+    assert!(inst_pol.enabled);
+    assert!(inst_pol.allow_mcp_control);
+    assert!(!inst_pol.allow_clipboard_read);
+    assert!(inst_pol.mouse_yank_override);
+    assert!(inst_pol.require_confirm_sensitive);
 
     // Windows AI purge catalog never collides with security guards
     let appx = BloatAppxManifest::embedded().unwrap();

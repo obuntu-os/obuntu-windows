@@ -431,6 +431,9 @@ if ($RustExe -and -not $optPackages) {
     if ($optPurgeWsl)  { $applyArgs += "--purge-wsl" }
     if ($DryRun)       { $applyArgs += "--dry-run" }
     & $RustExe @applyArgs
+    if (-not $DryRun) {
+        & $RustExe mcp register
+    }
     exit $LASTEXITCODE
 }
 

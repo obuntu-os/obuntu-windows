@@ -90,7 +90,7 @@ USAGE:
   obuntu-win purge-replaced [--include-capabilities] [--dry-run]
   obuntu-win ai status|models|enable [--mcp]|disable|pause|resume|stop|purge-windows-ai|diagnose [--ask] [--dry-run] [--json]
   obuntu-win computer observe|click|hover|drag|type|key|scroll|focus|open-app|open-url|screenshot|stop [--json]
-  obuntu-win mcp [--computer] [--print-config] [--self-test]
+  obuntu-win mcp [--computer] [--print-config] [--self-test] | register [--enable-control] [--dry-run] [--json]
   obuntu-win plugin list|new <name>|enable <id>|disable <id>|test <id>|dir [--json]
   obuntu-win elevate [args...]   (triggers official Windows UAC consent prompt for admin apply/shell)
   obuntu-win replacements [--json]
@@ -1128,6 +1128,9 @@ fn main() {
             let fix = has_flag(&args, "--fix");
             #[cfg(windows)]
             {
+                if fix {
+                    win_ai::register_mcp_clients_quiet(dry_run);
+                }
                 let rep = win_ops::run_doctor(fix);
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap());
@@ -1211,9 +1214,17 @@ fn main() {
         }
         "mcp" => {
             let include_computer = has_flag(&args, "--computer");
+            let is_register = args.get(1).map(String::as_str) == Some("register")
+                || has_flag(&args, "--register");
             #[cfg(windows)]
             {
-                if has_flag(&args, "--print-config") {
+                if is_register {
+                    let enable_ctrl = has_flag(&args, "--enable-control");
+                    if let Err(e) = win_ai::register_mcp_clients(enable_ctrl, dry_run, as_json) {
+                        eprintln!("mcp register failed: {e}");
+                        std::process::exit(1);
+                    }
+                } else if has_flag(&args, "--print-config") {
                     win_ai::print_mcp_config(include_computer);
                 } else if has_flag(&args, "--self-test") {
                     match win_ai::run_mcp_self_test(include_computer) {
@@ -1230,6 +1241,7 @@ fn main() {
             }
             #[cfg(not(windows))]
             {
+                let _ = is_register;
                 let tools = obuntu_win_core::ai_control::mcp_tools_list(include_computer);
                 println!("[linux] obuntu-win mcp exposes {} tools (computer={include_computer})", tools.len());
             }
@@ -1439,6 +1451,7 @@ fn main() {
                 let _ = win_ops::apply_theme(&theme_id, dry_run);
                 win_ops::install_obuntu_wallpapers_and_fonts(&theme_id, true, true, dry_run);
                 let _ = win_greeter::apply_obuntu_lockscreen(Some(&theme_id), dry_run);
+                win_ai::register_mcp_clients_quiet(dry_run);
                 let kill_now = shell_mode == "replace";
                 if let Err(e) = win_ops::configure_shell_mode(&shell_mode, &bin_dir, kill_now, dry_run) {
                     eprintln!("shell error: {e}");

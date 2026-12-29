@@ -71,6 +71,7 @@ Name: "{autoprograms}\{#MyAppName}\Restore Windows Explorer"; Filename: "{app}\b
 
 [Run]
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing the Visual C++ runtime..."; Flags: waituntilterminated; Check: FileExists(ExpandConstant('{tmp}\vc_redist.x64.exe'))
+Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "mcp register"; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "linux enable"; Flags: runhidden waituntilterminated; Tasks: debsupport
 Filename: "{app}\bin\{#MyAppExeName}"; Parameters: "setup"; Description: "Open Obuntu for Windows Setup"; Flags: nowait postinstall skipifsilent; Tasks: launchsetup
 

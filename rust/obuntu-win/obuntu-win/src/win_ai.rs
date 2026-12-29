@@ -7,10 +7,11 @@ use crate::win_ops::{
     send_wm_ipc, smart_open,
 };
 use obuntu_win_core::ai_control::{
-    append_audit_entry, default_ai_dir, detect_sensitive_action, load_ai_policy,
-    load_control_state, mcp_tools_list, now_unix, render_mcp_client_config, save_ai_policy,
-    save_control_state, AiControlState, AiPolicy, MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES,
-    WINDOWS_AI_POLICIES, WINDOWS_AI_PROCESSES,
+    append_audit_entry, default_ai_dir, default_installed_ai_policy, detect_sensitive_action,
+    load_ai_policy, load_control_state, mcp_tools_list, merge_codex_toml_mcp_config,
+    merge_mcp_json_config, now_unix, render_mcp_client_config, save_ai_policy, save_control_state,
+    AiControlState, AiPolicy, MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES, WINDOWS_AI_POLICIES,
+    WINDOWS_AI_PROCESSES,
 };
 use obuntu_win_core::browsers::resolve_preferred_browser;
 use obuntu_win_core::ipc::{WmCommand, WmResponse};
@@ -20,7 +21,7 @@ use obuntu_win_core::plugins::{
     set_plugin_enabled, DiscoveredPlugin, PluginOutput,
 };
 use obuntu_win_core::redact::redact_secrets;
-use obuntu_win_core::theme::{default_state_root, load_active_theme};
+use obuntu_win_core::theme::{default_bin_dir, default_state_root, load_active_theme};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -48,6 +49,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
+
+/// Ensures 1:1 physical-pixel coordinates for `computer_observe`, `computer_click`, and
+/// `computer_drag` on HiDPI displays (e.g. 125%/150% scaling).
+fn ensure_per_monitor_dpi_aware() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4);
+    }
+}
 
 fn get_win_text(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
@@ -863,20 +877,58 @@ pub fn computer_focus_window(query: &str, from_mcp: bool) -> Result<String, Stri
 pub fn computer_open_app(name: &str, from_mcp: bool) -> Result<String, String> {
     let ai_dir = default_ai_dir();
     check_control_gate("obuntu-pilot", &format!("Open {name}"), from_mcp)?;
-    let bin_dir = default_state_root().join("bin");
+    let sys_bin = default_bin_dir();
+    let local_bin = default_state_root().join("bin");
+    let find_obuntu_bin = |exe: &str| -> std::path::PathBuf {
+        let p = sys_bin.join(exe);
+        if p.is_file() {
+            return p;
+        }
+        let l = local_bin.join(exe);
+        if l.is_file() {
+            return l;
+        }
+        std::path::PathBuf::from(exe)
+    };
     let low = name.trim().to_ascii_lowercase();
     match low.as_str() {
         "files" | "flea" => {
-            let _ = Command::new(bin_dir.join("obuntu-win-files.exe")).spawn();
+            let flea = find_obuntu_bin("flea-gui.exe");
+            let exe = if flea.is_file() {
+                flea
+            } else {
+                find_obuntu_bin("obuntu-win-files.exe")
+            };
+            let _ = Command::new(exe).spawn();
         }
         "notes" | "notepad" => {
-            let _ = Command::new(bin_dir.join("obuntu-win-shell.exe")).arg("--notes").spawn();
+            let _ = Command::new(find_obuntu_bin("obuntu-win-shell.exe"))
+                .arg("--notes")
+                .spawn();
         }
         "perf" | "tasks" => {
-            let _ = Command::new(bin_dir.join("obuntu-win-shell.exe")).arg("--perf").spawn();
+            let _ = Command::new(find_obuntu_bin("obuntu-win-shell.exe"))
+                .arg("--perf")
+                .spawn();
         }
-        "terminal" | "wt" => {
-            if Command::new("wt.exe").spawn().is_err() {
+        "terminal" | "wt" | "ghostty" => {
+            let pref = crate::win_qml_bridge::preferred_terminal_mode();
+            let mut launched = false;
+            if matches!(pref.as_str(), "ghostty" | "noctty" | "ghostwin") || low == "ghostty" {
+                if let Some(g) = crate::win_qml_bridge::find_ghostty_exe() {
+                    launched = Command::new(g).spawn().is_ok();
+                }
+            }
+            if !launched {
+                if let Some(wt) = std::env::var("LOCALAPPDATA")
+                    .ok()
+                    .map(|l| std::path::PathBuf::from(l).join("Microsoft").join("WindowsApps").join("wt.exe"))
+                    .filter(|p| p.exists())
+                {
+                    launched = Command::new(wt).spawn().is_ok();
+                }
+            }
+            if !launched {
                 let _ = Command::new("powershell.exe").arg("-NoLogo").spawn();
             }
         }
@@ -894,6 +946,232 @@ pub fn computer_open_app(name: &str, from_mcp: bool) -> Result<String, String> {
     }
     append_audit_entry(&ai_dir, "computer_open_app", "ok", name);
     Ok(format!("Launched '{name}'"))
+}
+
+/// Collects recent redacted Windows Event Log errors (System + Application, Level <= 2).
+pub fn collect_journal_errors(lines: usize) -> Vec<String> {
+    let cap = lines.clamp(1, 100);
+    let per_log = (cap / 2).max(5).to_string();
+    let mut out_lines = Vec::new();
+    for log_name in ["System", "Application"] {
+        if let Ok(o) = Command::new("wevtutil.exe")
+            .args([
+                "qe",
+                log_name,
+                "/q:*[System[(Level=1 or Level=2)]]",
+                &format!("/c:{per_log}"),
+                "/rd:true",
+                "/f:xml",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let entries = obuntu_win_core::win_utils::parse_wevtutil_xml(
+                &String::from_utf8_lossy(&o.stdout),
+                log_name,
+            );
+            for e in entries {
+                let ts = e.time_created.get(0..19).unwrap_or(&e.time_created);
+                let msg: String = e.message.chars().take(160).collect();
+                let (safe, _) = redact_secrets(&format!("{ts} [{log_name}/{}] {msg}", e.provider));
+                out_lines.push(safe);
+            }
+        }
+    }
+    out_lines.truncate(cap);
+    out_lines
+}
+
+/// Extracts redacted text from the active window or screen:
+/// 1. Native Win32 window title & child controls (`EnumChildWindows` + `GetWindowTextW`)
+/// 2. Optional Windows 11 built-in offline WinRT `Windows.Media.Ocr.OcrEngine` fallback when
+///    `mode == "ocr"` or the active window is GPU-rendered (Electron/Chrome/GPUI) with few Win32 controls.
+pub fn computer_extract_text(mode: &str) -> Result<Value, String> {
+    ensure_per_monitor_dpi_aware();
+    let obs = computer_observe(false);
+    if obs.locked {
+        return Err("PAUSED: screen locked — refusing to read screen text".into());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !obs.active_window.trim().is_empty() {
+        lines.push(obs.active_window.clone());
+    }
+    for el in &obs.elements {
+        let t = el.label.trim();
+        if !t.is_empty() && !lines.iter().any(|l| l == t) {
+            lines.push(t.to_string());
+        }
+    }
+
+    let need_ocr = mode.eq_ignore_ascii_case("ocr")
+        || mode.eq_ignore_ascii_case("screen")
+        || lines.len() < 3;
+    let mut ocr_used = false;
+    if need_ocr {
+        let tmp_png = std::env::temp_dir().join(format!("obuntu-ocr-{}.png", std::process::id()));
+        if capture_screenshot(Some(&tmp_png)).is_ok() && tmp_png.is_file() {
+            let ps = format!(
+                "$ErrorActionPreference='SilentlyContinue'; \
+                 Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+                 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
+                 function Await($op, $t) {{ $m = $asTask.MakeGenericMethod($t); $task = $m.Invoke($null, @($op)); $task.Wait(6000) | Out-Null; $task.Result }}; \
+                 [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null; \
+                 [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime] | Out-Null; \
+                 [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime] | Out-Null; \
+                 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{}')) ([Windows.Storage.StorageFile]); \
+                 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
+                 $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
+                 $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+                 $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
+                 $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
+                 if ($res -and $res.Lines) {{ $res.Lines | ForEach-Object {{ $_.Text }} }}",
+                tmp_png.display().to_string().replace('\'', "''")
+            );
+            if let Ok(out) = Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    for l in String::from_utf8_lossy(&out.stdout).lines() {
+                        let t = l.trim();
+                        if !t.is_empty() {
+                            let (safe, _) = redact_secrets(t);
+                            if !lines.iter().any(|x| x == &safe) {
+                                lines.push(safe);
+                            }
+                            ocr_used = true;
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_png);
+        }
+    }
+
+    Ok(json!({
+        "mode": mode,
+        "active_window": obs.active_window,
+        "ocr_used": ocr_used,
+        "line_count": lines.len(),
+        "lines": lines.into_iter().take(200).collect::<Vec<_>>(),
+    }))
+}
+
+/// Strictly loopback (`127.0.0.1` only) Chrome DevTools Protocol browser helper.
+pub fn computer_browser_cdp(
+    action: &str,
+    port: u16,
+    url: Option<&str>,
+    target_id: Option<&str>,
+    from_mcp: bool,
+) -> Result<Value, String> {
+    let base = format!("http://127.0.0.1:{port}");
+    let curl_get = |endpoint: &str, put: bool| -> Result<String, String> {
+        let mut cmd = Command::new("curl.exe");
+        cmd.args(["-fsS", "--max-time", "3"]);
+        if put {
+            cmd.args(["-X", "PUT"]);
+        }
+        let full = format!("{base}{endpoint}");
+        let out = cmd
+            .arg(&full)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("curl.exe failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "no local CDP browser listening on 127.0.0.1:{port} (launch your browser with --remote-debugging-port={port})"
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    };
+
+    match action {
+        "status" => {
+            let raw = curl_get("/json/version", false)?;
+            let (safe, _) = redact_secrets(&raw);
+            let parsed: Value = serde_json::from_str(&safe).unwrap_or_else(|_| json!({"raw": safe}));
+            Ok(json!({ "cdp_url": base, "version": parsed }))
+        }
+        "tabs" => {
+            let raw = curl_get("/json/list", false)?;
+            let (safe, _) = redact_secrets(&raw);
+            let list: Value = serde_json::from_str(&safe).unwrap_or_else(|_| json!([]));
+            let tabs: Vec<Value> = list
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| t["type"].as_str() == Some("page"))
+                        .map(|t| {
+                            json!({
+                                "id": t["id"],
+                                "title": t["title"],
+                                "url": t["url"],
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({ "cdp_url": base, "count": tabs.len(), "tabs": tabs }))
+        }
+        "open" => {
+            check_control_gate("obuntu-pilot", "Open browser tab", from_mcp)?;
+            let u = url.ok_or("computer_browser action='open' requires 'url'")?;
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err("URL must start with http:// or https://".into());
+            }
+            let encoded = u.replace(' ', "%20");
+            let raw = curl_get(&format!("/json/new?{encoded}"), true)
+                .or_else(|_| curl_get(&format!("/json/new?{encoded}"), false))?;
+            let (safe, _) = redact_secrets(&raw);
+            Ok(serde_json::from_str(&safe).unwrap_or_else(|_| json!({"opened": u})))
+        }
+        "focus" => {
+            check_control_gate("obuntu-pilot", "Focus browser tab", from_mcp)?;
+            let tid = target_id.ok_or("computer_browser action='focus' requires 'target_id'")?;
+            if !tid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err("invalid target_id".into());
+            }
+            let _ = curl_get(&format!("/json/activate/{tid}"), false)?;
+            Ok(json!({ "focused": tid }))
+        }
+        other => Err(format!("unknown computer_browser action '{other}' (use status|tabs|open|focus)")),
+    }
+}
+
+pub fn computer_request_access(reason: &str, duration_minutes: u32) -> Value {
+    let ai_dir = default_ai_dir();
+    let policy = load_ai_policy(&ai_dir);
+    let control = load_control_state(&ai_dir);
+    let locked = is_workstation_locked();
+    let granted = policy.enabled && policy.allow_mcp_control && !locked && !control.paused && !control.aborted;
+    if !granted && !locked {
+        let _ = crate::win_ops::send_local_notification(
+            "Obuntu Computer Use",
+            &format!("Agent requested access ({duration_minutes}m): {reason}"),
+            obuntu_win_core::subsystems::NotifyUrgency::Normal,
+        );
+    }
+    json!({
+        "granted": granted,
+        "enabled": policy.enabled,
+        "allow_mcp_control": policy.allow_mcp_control,
+        "locked": locked,
+        "paused": control.paused,
+        "aborted": control.aborted,
+        "mouse_yank_override": policy.mouse_yank_override,
+        "require_confirm_sensitive": policy.require_confirm_sensitive,
+        "hint": if granted {
+            "Access granted (lock-screen guard, mouse-yank override & sensitive-action gate active)."
+        } else if locked {
+            "Screen is locked; refusing to act until unlocked."
+        } else if control.aborted || control.paused {
+            "Paused/aborted by user; run `obuntu-win ai resume` to re-enable."
+        } else {
+            "Enable via `obuntu-win ai enable --mcp` or `obuntu-win mcp register --enable-control`."
+        }
+    })
 }
 
 pub fn computer_open_url(url: &str, from_mcp: bool) -> Result<String, String> {
@@ -1006,11 +1284,38 @@ fn handle_mcp_tool_call(name: &str, args: &Value, allow_computer_tools: bool) ->
             let rep = collect_diagnose_report();
             Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
         }
+        "obuntu_journal_errors" => {
+            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let errs = collect_journal_errors(lines);
+            Ok(serde_json::to_string_pretty(&json!({
+                "count": errs.len(),
+                "errors": errs,
+            }))
+            .unwrap_or_default())
+        }
         _ if allow_computer_tools && name.starts_with("computer_") => match name {
             "computer_observe" => {
                 let inc_clip = args.get("include_clipboard").and_then(Value::as_bool).unwrap_or(false);
                 let obs = computer_observe(inc_clip);
                 Ok(serde_json::to_string_pretty(&obs).unwrap_or_default())
+            }
+            "computer_extract_text" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("window");
+                computer_extract_text(mode)
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+            }
+            "computer_browser" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("tabs");
+                let port = args.get("port").and_then(Value::as_u64).unwrap_or(9222) as u16;
+                let url = args.get("url").and_then(Value::as_str);
+                let tid = args.get("target_id").and_then(Value::as_str);
+                computer_browser_cdp(action, port, url, tid, true)
+                    .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+            }
+            "computer_request_access" => {
+                let reason = args.get("reason").and_then(Value::as_str).unwrap_or("desktop assistance");
+                let dur = args.get("duration_minutes").and_then(Value::as_u64).unwrap_or(15) as u32;
+                Ok(serde_json::to_string_pretty(&computer_request_access(reason, dur)).unwrap_or_default())
             }
             "computer_click" => {
                 let target = args.get("target").and_then(Value::as_str).unwrap_or("");
@@ -1084,16 +1389,28 @@ pub fn dispatch_mcp_jsonrpc(req: &Value, include_computer: bool) -> Option<Value
     let params = req.get("params").cloned().unwrap_or(json!({}));
 
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": if include_computer { "obuntu-computer" } else { "obuntu-local" },
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        }),
-        "notifications/initialized" => return None,
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let negotiated = match requested {
+                "2024-11-05" | "2025-03-26" | "2025-06-18" => requested,
+                _ => MCP_PROTOCOL_VERSION,
+            };
+            json!({
+                "protocolVersion": negotiated,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": if include_computer { "obuntu-computer" } else { "obuntu-local" },
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            })
+        }
+        m if m.starts_with("notifications/") => return None,
         "ping" => json!({}),
+        "resources/list" => json!({ "resources": [] }),
+        "prompts/list" => json!({ "prompts": [] }),
         "tools/list" => json!({ "tools": mcp_tools_list(include_computer) }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1119,6 +1436,7 @@ pub fn dispatch_mcp_jsonrpc(req: &Value, include_computer: bool) -> Option<Value
 }
 
 pub fn run_mcp_stdio(include_computer: bool) -> Result<(), String> {
+    ensure_per_monitor_dpi_aware();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -1139,6 +1457,7 @@ pub fn run_mcp_stdio(include_computer: bool) -> Result<(), String> {
 }
 
 pub fn run_mcp_self_test(include_computer: bool) -> Result<String, String> {
+    ensure_per_monitor_dpi_aware();
     // 1. Initialize handshake
     let init = dispatch_mcp_jsonrpc(
         &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
@@ -1156,12 +1475,12 @@ pub fn run_mcp_self_test(include_computer: bool) -> Result<String, String> {
     )
     .ok_or("missing tools/list response")?;
     let count = list["result"]["tools"].as_array().map(|a| a.len()).unwrap_or(0);
-    let expected_min = if include_computer { 18 } else { 7 };
+    let expected_min = if include_computer { 23 } else { 9 };
     if count < expected_min {
         return Err(format!("expected >= {expected_min} MCP tools, got {count}"));
     }
 
-    // 3. Read-only health tool
+    // 3. Read-only health tool + journal errors
     let health = dispatch_mcp_jsonrpc(
         &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"obuntu_system_health","arguments":{}}}),
         include_computer,
@@ -1170,10 +1489,28 @@ pub fn run_mcp_self_test(include_computer: bool) -> Result<String, String> {
     if health["result"]["isError"].as_bool() == Some(true) {
         return Err(format!("obuntu_system_health returned error: {health}"));
     }
+    let journal = dispatch_mcp_jsonrpc(
+        &json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"obuntu_journal_errors","arguments":{"lines":5}}}),
+        include_computer,
+    )
+    .ok_or("missing journal response")?;
+    if journal["result"]["isError"].as_bool() == Some(true) {
+        return Err(format!("obuntu_journal_errors returned error: {journal}"));
+    }
 
-    // 4. Verify safety gate blocks computer_click when allow_mcp_control is false
+    // 4. Computer-use read-only observation + safety gate check
     if include_computer {
+        let obs = dispatch_mcp_jsonrpc(
+            &json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"computer_observe","arguments":{}}}),
+            true,
+        )
+        .ok_or("missing computer_observe response")?;
+        if obs["result"]["isError"].as_bool() == Some(true) {
+            return Err(format!("computer_observe returned error: {obs}"));
+        }
+
         let ai_dir = default_ai_dir();
+        let prev_exists = ai_dir.join("policy.json").is_file();
         let prev = load_ai_policy(&ai_dir);
         let mut locked_pol = prev.clone();
         locked_pol.allow_mcp_control = false;
@@ -1183,7 +1520,11 @@ pub fn run_mcp_self_test(include_computer: bool) -> Result<String, String> {
             true,
         )
         .ok_or("missing gated response")?;
-        let _ = save_ai_policy(&ai_dir, &prev);
+        if prev_exists {
+            let _ = save_ai_policy(&ai_dir, &prev);
+        } else {
+            let _ = std::fs::remove_file(ai_dir.join("policy.json"));
+        }
         if gated["result"]["isError"].as_bool() != Some(true) {
             return Err("SECURITY FAIL: computer_click succeeded while allow_mcp_control=false!".into());
         }
@@ -1194,8 +1535,12 @@ pub fn run_mcp_self_test(include_computer: bool) -> Result<String, String> {
     ))
 }
 
-pub fn print_mcp_config(include_computer: bool) {
-    let exe = std::env::current_exe()
+fn canonical_mcp_exe_path() -> String {
+    let sys_exe = default_bin_dir().join("obuntu-win.exe");
+    if sys_exe.is_file() {
+        return sys_exe.display().to_string();
+    }
+    std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| {
             default_state_root()
@@ -1203,8 +1548,137 @@ pub fn print_mcp_config(include_computer: bool) {
                 .join("obuntu-win.exe")
                 .display()
                 .to_string()
-        });
+        })
+}
+
+pub fn print_mcp_config(include_computer: bool) {
+    let exe = canonical_mcp_exe_path();
     println!("{}", render_mcp_client_config(&exe, include_computer));
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct McpRegisterReport {
+    pub exe_path: String,
+    pub shims_written: Vec<String>,
+    pub clients_updated: Vec<String>,
+    pub policy_initialized: bool,
+    pub allow_mcp_control: bool,
+}
+
+/// Auto-registers `obuntu-local` and `obuntu-computer` MCP servers across local AI clients
+/// (Claude `~/.claude.json`, Codex `~/.codex/config.toml`, Gemini/Antigravity `~/.gemini/settings.json`),
+/// creates `obuntu-mcp.cmd` / `obuntu-computer.cmd` PATH wrappers, and initializes `policy.json`
+/// on fresh installs (without clobbering existing user entries or explicit policy choices).
+pub fn register_mcp_clients(enable_control: bool, dry_run: bool, as_json: bool) -> Result<McpRegisterReport, String> {
+    let exe = canonical_mcp_exe_path();
+    let mut shims_written = Vec::new();
+    let mut clients_updated = Vec::new();
+
+    // 1. Expose `obuntu-mcp.cmd` and `obuntu-computer.cmd` on PATH (Program Files when writable + LocalAppData)
+    let mcp_cmd_body = format!("@echo off\r\n\"{exe}\" mcp %*\r\n");
+    let comp_cmd_body = format!("@echo off\r\n\"{exe}\" mcp --computer %*\r\n");
+    for bin_dir in [default_bin_dir(), default_state_root().join("bin")] {
+        if dry_run {
+            shims_written.push(bin_dir.join("obuntu-mcp.cmd").display().to_string());
+            shims_written.push(bin_dir.join("obuntu-computer.cmd").display().to_string());
+            continue;
+        }
+        if std::fs::create_dir_all(&bin_dir).is_ok() {
+            let p1 = bin_dir.join("obuntu-mcp.cmd");
+            let p2 = bin_dir.join("obuntu-computer.cmd");
+            if std::fs::write(&p1, &mcp_cmd_body).is_ok() {
+                shims_written.push(p1.display().to_string());
+            }
+            if std::fs::write(&p2, &comp_cmd_body).is_ok() {
+                shims_written.push(p2.display().to_string());
+            }
+        }
+    }
+
+    // 2. Non-destructively register in Claude, Codex, and Gemini/Antigravity user configs
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let home_dir = std::path::PathBuf::from(home);
+
+        // Claude Code (~/.claude.json) & Gemini/Antigravity (~/.gemini/settings.json)
+        for (label, path) in [
+            ("claude", home_dir.join(".claude.json")),
+            ("gemini", home_dir.join(".gemini").join("settings.json")),
+        ] {
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(merged) = merge_mcp_json_config(&existing, &exe) {
+                if !dry_run {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&path, format!("{merged}\n")).is_ok() {
+                        clients_updated.push(format!("{label}: {}", path.display()));
+                    }
+                } else {
+                    clients_updated.push(format!("{label} (dry-run): {}", path.display()));
+                }
+            }
+        }
+
+        // Codex (~/.codex/config.toml)
+        let codex_path = home_dir.join(".codex").join("config.toml");
+        let existing_toml = std::fs::read_to_string(&codex_path).unwrap_or_default();
+        let merged_toml = merge_codex_toml_mcp_config(&existing_toml, &exe);
+        if !dry_run {
+            if let Some(parent) = codex_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&codex_path, merged_toml).is_ok() {
+                clients_updated.push(format!("codex: {}", codex_path.display()));
+            }
+        } else {
+            clients_updated.push(format!("codex (dry-run): {}", codex_path.display()));
+        }
+    }
+
+    // 3. Initialize default installed AI policy only if missing (or explicit --enable-control)
+    let ai_dir = default_ai_dir();
+    let policy_path = ai_dir.join("policy.json");
+    let mut policy_initialized = false;
+    let final_policy = if !policy_path.is_file() || enable_control {
+        let mut pol = if policy_path.is_file() {
+            load_ai_policy(&ai_dir)
+        } else {
+            default_installed_ai_policy()
+        };
+        pol.enabled = true;
+        pol.allow_mcp_control = true;
+        if !dry_run {
+            let _ = save_ai_policy(&ai_dir, &pol);
+        }
+        policy_initialized = true;
+        pol
+    } else {
+        load_ai_policy(&ai_dir)
+    };
+
+    let rep = McpRegisterReport {
+        exe_path: exe,
+        shims_written,
+        clients_updated,
+        policy_initialized,
+        allow_mcp_control: final_policy.allow_mcp_control,
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+    } else {
+        println!(
+            "[mcp] Registered obuntu-local & obuntu-computer ({}) -> {} client config(s), {} shim(s) (allow_mcp_control={}).",
+            rep.exe_path,
+            rep.clients_updated.len(),
+            rep.shims_written.len(),
+            rep.allow_mcp_control
+        );
+    }
+    Ok(rep)
+}
+
+pub fn register_mcp_clients_quiet(dry_run: bool) {
+    let _ = register_mcp_clients(false, dry_run, false);
 }
 
 // ============================================================================
@@ -1566,6 +2040,7 @@ pub fn run_ai_diagnose(ask_ai: bool, as_json: bool) -> Result<(), String> {
 }
 
 pub fn computer_cli(args: &[String], as_json: bool) -> Result<(), String> {
+    ensure_per_monitor_dpi_aware();
     let sub = args.get(1).map(String::as_str).unwrap_or("observe");
     match sub {
         "observe" => {
