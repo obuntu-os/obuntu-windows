@@ -12,7 +12,8 @@ use obuntu_win_core::ai_control::{
     default_installed_ai_policy, detect_sensitive_action, format_takeover_countdown_caption,
     load_ai_policy, load_control_state, mcp_tools_list, merge_codex_toml_mcp_config,
     merge_mcp_json_config, needs_takeover_grace_countdown, now_unix, render_mcp_client_config,
-    run_takeover_countdown_loop, save_ai_policy, save_control_state, AiControlState, AiPolicy,
+    run_takeover_countdown_loop, save_ai_policy, save_control_state,
+    write_file_atomic_windows_safe, AiControlState, AiPolicy,
     GraceCountdownOutcome, MAX_TAKEOVER_GRACE_MS, MCP_PROTOCOL_VERSION, WINDOWS_AI_APPX_PACKAGES,
     WINDOWS_AI_POLICIES, WINDOWS_AI_PROCESSES,
 };
@@ -1342,11 +1343,8 @@ pub fn write_computer_hud(
         "pid": std::process::id(),
         "ts": now_unix() as f64,
     });
-    let tmp = dst.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
+        let _ = write_file_atomic_windows_safe(&dst, &bytes);
     }
 }
 
@@ -1354,15 +1352,9 @@ pub fn write_computer_hud(
 /// dismiss immediately and never get trapped showing a buttonless `"Stopped by user"` or `"Done"` pill.
 pub fn write_computer_hud_idle() {
     let dst = computer_hud_path();
-    if let Some(p) = dst.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
     let payload = build_idle_computer_hud_json(now_unix());
-    let tmp = dst.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
+        let _ = write_file_atomic_windows_safe(&dst, &bytes);
     }
 }
 

@@ -450,9 +450,43 @@ fn ai_control_policy_mcp_schemas_and_windows_ai_purge_guards_hold() {
         |_| {},
     );
     assert_eq!(res_ok, crate::ai_control::GraceCountdownOutcome::Completed);
-    assert!(ticks.len() >= 8);
+    assert_eq!(ticks.len(), 3, "expected exactly 3 deduplicated second transitions (3s, 2s, 1s)");
     assert!(ticks[0].contains("3s"));
-    assert!(ticks.last().unwrap().contains("1s"));
+    assert!(ticks[1].contains("2s"));
+    assert!(ticks[2].contains("1s"));
+
+    // Regression test: mouse movement landing right on the 3s -> 2s tick boundary (poll #6 / 500ms)
+    // MUST cancel BEFORE emitting a stale "2s" HUD tick!
+    let mut boundary_poll = 0u32;
+    let mut boundary_ticks: Vec<String> = Vec::new();
+    let res_boundary = crate::ai_control::run_takeover_countdown_loop(
+        2500,
+        100,
+        || false,
+        || false,
+        || {
+            boundary_poll += 1;
+            boundary_poll >= 6 // 500ms (remaining = 2000ms) = exact 3s -> 2s boundary
+        },
+        || false,
+        |rem| boundary_ticks.push(crate::ai_control::format_takeover_countdown_caption(rem)),
+        |_| {},
+    );
+    assert_eq!(res_boundary, crate::ai_control::GraceCountdownOutcome::CancelledByMouse);
+    assert_eq!(boundary_ticks.len(), 1, "must NOT emit a stale 2s tick when cancelled on boundary");
+    assert!(boundary_ticks[0].contains("3s"));
+
+    // Reliable atomic writer updates file cleanly and leaves zero .tmp files
+    let atomic_dst = tmp.join("hud.json");
+    crate::ai_control::write_file_atomic_windows_safe(&atomic_dst, br#"{"status":"active"}"#).unwrap();
+    crate::ai_control::write_file_atomic_windows_safe(&atomic_dst, br#"{"status":"idle"}"#).unwrap();
+    assert_eq!(std::fs::read_to_string(&atomic_dst).unwrap(), r#"{"status":"idle"}"#);
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "expected 0 leftover .tmp files");
 
     // Countdown loop: mouse movement mid-countdown cancels IMMEDIATELY before input
     let mut poll_n = 0u32;

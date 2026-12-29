@@ -16,7 +16,56 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Reliably writes a small JSON state file on Windows even when Quickshell (`QFile`) or
+/// Windows Defender briefly holds a read handle without `FILE_SHARE_DELETE`:
+/// 1. Writes to a unique per-PID/sequence temp file (never collides across concurrent callers).
+/// 2. Retries atomic `rename` with short backoff to ride out brief reader handles.
+/// 3. Falls back to direct in-place overwrite (which succeeds under `FILE_SHARE_WRITE`)
+///    and cleans up the temp file so `hud.json` / `control.json` are never left stale.
+pub fn write_file_atomic_windows_safe(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let tmp = dst.with_file_name(format!("{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+    if std::fs::write(&tmp, bytes).is_ok() {
+        for attempt in 0..8u32 {
+            match std::fs::rename(&tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    let mut last_err = String::new();
+    for attempt in 0..6u32 {
+        match std::fs::write(dst, bytes) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(format!("write {}: {last_err}", dst.display()))
+}
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const DEFAULT_TAKEOVER_GRACE_MS: u64 = 2500;
@@ -273,9 +322,8 @@ pub fn load_ai_policy(ai_dir: &Path) -> AiPolicy {
 }
 
 pub fn save_ai_policy(ai_dir: &Path, policy: &AiPolicy) -> Result<(), String> {
-    std::fs::create_dir_all(ai_dir).map_err(|e| format!("mkdir {}: {e}", ai_dir.display()))?;
     let json = serde_json::to_string_pretty(policy).map_err(|e| e.to_string())?;
-    std::fs::write(ai_dir.join("policy.json"), json).map_err(|e| e.to_string())
+    write_file_atomic_windows_safe(&ai_dir.join("policy.json"), json.as_bytes())
 }
 
 pub fn load_control_state(ai_dir: &Path) -> AiControlState {
@@ -287,9 +335,8 @@ pub fn load_control_state(ai_dir: &Path) -> AiControlState {
 }
 
 pub fn save_control_state(ai_dir: &Path, state: &AiControlState) -> Result<(), String> {
-    std::fs::create_dir_all(ai_dir).map_err(|e| format!("mkdir {}: {e}", ai_dir.display()))?;
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    std::fs::write(ai_dir.join("control.json"), json).map_err(|e| e.to_string())
+    write_file_atomic_windows_safe(&ai_dir.join("control.json"), json.as_bytes())
 }
 
 /// Applies physical mouse-yank takeover cleanly: pauses & aborts the active AI session and
@@ -389,14 +436,12 @@ where
     }
     let step = step_ms.clamp(25, 250);
     let mut elapsed = 0u64;
-    let mut last_hud_elapsed: Option<u64> = None;
+    let mut last_displayed_secs: Option<u64> = None;
 
     while elapsed < grace_ms {
-        let remaining = grace_ms.saturating_sub(elapsed);
-        if last_hud_elapsed.map_or(true, |prev| elapsed.saturating_sub(prev) >= 250) {
-            on_tick(remaining);
-            last_hud_elapsed = Some(elapsed);
-        }
+        // Always check cancel signals BEFORE emitting a new HUD tick so a mouse yank or
+        // Esc×2 that arrived during sleep never publishes a stale "2s" HUD frame right before
+        // cancelling (prevents racing with Quickshell's hud.json reader).
         if is_locked() {
             return GraceCountdownOutcome::CancelledByLock;
         }
@@ -408,6 +453,12 @@ where
         }
         if is_double_esc() {
             return GraceCountdownOutcome::CancelledByEsc;
+        }
+        let remaining = grace_ms.saturating_sub(elapsed);
+        let displayed_secs = ((remaining.saturating_add(999)) / 1000).max(1);
+        if last_displayed_secs != Some(displayed_secs) {
+            on_tick(remaining);
+            last_displayed_secs = Some(displayed_secs);
         }
         let dt = step.min(remaining);
         sleep_step(dt);
