@@ -16,10 +16,10 @@
   #define MyAppPublisher "Obuntu OS"
 #endif
 #ifndef MyAppURL
-  #define MyAppURL "https://github.com/obuntu-os/obuntu-windows"
+  #define MyAppURL "https://osmund.uk"
 #endif
 #ifndef MyAppSupportURL
-  #define MyAppSupportURL "https://github.com/obuntu-os/obuntu-windows/issues"
+  #define MyAppSupportURL "https://github.com/osmund-os/obuntu-windows/issues"
 #endif
 #ifndef MyInstallDirName
   #define MyInstallDirName "Obuntu"

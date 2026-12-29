@@ -3180,7 +3180,7 @@ fn map_direct_native_source(item_low: &str) -> Option<DirectNativeSource> {
     match item_low {
         "ghostty" | "noctty" => Some(DirectNativeSource::GithubRelease { repo: "amanthanvi/noctty" }),
         "ghostwin" => Some(DirectNativeSource::GithubRelease { repo: "shiweis/ghostwin" }),
-        "flea" => Some(DirectNativeSource::GithubRelease { repo: "obuntu-os/flea" }),
+        "flea" => Some(DirectNativeSource::GithubRelease { repo: "osmund-os/flea" }),
         "zen" | "zen-browser" => Some(DirectNativeSource::GithubRelease { repo: "zen-browser/desktop" }),
         "t3-code" => Some(DirectNativeSource::GithubRelease { repo: "pingdotgg/t3code" }),
         "openwhispr" | "whisper" => Some(DirectNativeSource::GithubRelease { repo: "HeroTools/open-whispr" }),

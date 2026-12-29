@@ -105,7 +105,7 @@ function Resolve-ObuntuWindowsRoot {
     $extractTo = Join-Path $cacheRoot "extracted"
     New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
 
-    $url = "https://github.com/obuntu-os/obuntu-windows/archive/refs/heads/$RepoBranch.zip"
+    $url = "https://github.com/osmund-os/obuntu-windows/archive/refs/heads/$RepoBranch.zip"
     Write-Host "[obuntu-win] Downloading Obuntu Windows modules from $url ..." -ForegroundColor Cyan
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zipPath
     if (Test-Path $extractTo) { Remove-Item -Recurse -Force $extractTo }
@@ -154,12 +154,12 @@ function Ensure-ObuntuNativeLayerBundles {
         @{
             Name  = "Quickshell (Real Qt6/QML + D3D11 RHI)"
             Check = (Join-Path $binDir "quickshell.exe")
-            Url   = "https://github.com/obuntu-os/quickshell/releases/download/win-latest/quickshell-windows-x86_64.zip"
+            Url   = "https://github.com/osmund-os/quickshell/releases/download/win-latest/quickshell-windows-x86_64.zip"
         },
         @{
             Name  = "Flea (Real GPUI D3D11 + DirectWrite)"
             Check = (Join-Path $binDir "flea-gui.exe")
-            Url   = "https://github.com/obuntu-os/flea/releases/download/win-latest/flea-windows-x86_64.zip"
+            Url   = "https://github.com/osmund-os/flea/releases/download/win-latest/flea-windows-x86_64.zip"
         }
     )
     foreach ($b in $bundles) {

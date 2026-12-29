@@ -116,7 +116,7 @@ fn init_obuntu_rootfs() -> Result<PathBuf, String> {
     let os_rel = rootfs.join("etc/os-release");
     let _ = std::fs::write(
         &os_rel,
-        "NAME=\"Obuntu\"\nID=obuntu\nVERSION=\"26.04 Native-NT\"\nPRETTY_NAME=\"Obuntu Native (Zero-VM Windows)\"\nHOME_URL=\"https://github.com/obuntu-os/obuntu\"\n",
+        "NAME=\"OSmund\"\nID=obuntu\nVERSION=\"26.04 Native-NT\"\nPRETTY_NAME=\"OSmund Native (Zero-VM Windows)\"\nHOME_URL=\"https://osmund.uk\"\n",
     );
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "obuntu-win".into());
     let _ = std::fs::write(rootfs.join("etc/hostname"), format!("{host}\n"));
