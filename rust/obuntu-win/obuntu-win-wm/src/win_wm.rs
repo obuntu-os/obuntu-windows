@@ -1192,6 +1192,7 @@ struct LayoutApplyCache {
     topmost: HashSet<u64>,
 }
 
+static SHOW_DESKTOP_TOGGLED_MS: AtomicU64 = AtomicU64::new(0);
 static APPLY_CACHE: OnceLock<Mutex<LayoutApplyCache>> = OnceLock::new();
 
 fn invalidate_apply_cache() {
@@ -1824,8 +1825,21 @@ unsafe extern "system" fn win_event_cb(
     let mut changed = false;
     match event {
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+            if rt.manager.show_desktop {
+                // Ignore stale show events from windows we just hid via Super+D; only exit
+                // show_desktop when a genuinely new manageable window launches after the toggle settles.
+                if rt.manager.find_window_workspace(id).is_some()
+                    || now_unix_ms().saturating_sub(SHOW_DESKTOP_TOGGLED_MS.load(Ordering::Relaxed)) < 400
+                {
+                    return;
+                }
+            }
             let allow_bl = rt.borderless_ids.contains(&id);
             if is_manageable_window_ext(hwnd, false, allow_bl) {
+                if rt.manager.show_desktop {
+                    rt.manager.show_desktop = false;
+                    invalidate_apply_cache();
+                }
                 rt.minimized_ids.retain(|&x| x != id);
                 add_window_with_rules(&mut rt, hwnd, id);
                 changed = true;
@@ -1859,11 +1873,23 @@ unsafe extern "system" fn win_event_cb(
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
+            if rt.manager.show_desktop {
+                // Never let in-flight focus transfers between hidden windows fight Super+D!
+                if rt.manager.find_window_workspace(id).is_some()
+                    || now_unix_ms().saturating_sub(SHOW_DESKTOP_TOGGLED_MS.load(Ordering::Relaxed)) < 400
+                {
+                    return;
+                }
+            }
             let allow_bl = rt.borderless_ids.contains(&id);
             if rt.manager.find_window_workspace(id).is_some() {
                 rt.manager.focused = Some(id);
                 changed = true;
             } else if is_manageable_window_ext(hwnd, false, allow_bl) {
+                if rt.manager.show_desktop {
+                    rt.manager.show_desktop = false;
+                    invalidate_apply_cache();
+                }
                 rt.manager.add_window(id);
                 changed = true;
             }
@@ -2332,7 +2358,16 @@ fn handle_hotkey(hotkey_id: i32) {
             }
             HK_DESKTOP => {
                 rt.manager.show_desktop = !rt.manager.show_desktop;
+                SHOW_DESKTOP_TOGGLED_MS.store(now_unix_ms(), Ordering::Relaxed);
                 invalidate_apply_cache();
+                if !rt.manager.show_desktop {
+                    focus_after = rt.manager.focused.or_else(|| {
+                        rt.manager
+                            .workspaces
+                            .get(&rt.manager.active_workspace)
+                            .and_then(|v| v.last().copied())
+                    });
+                }
                 need_apply = true;
             }
             HK_MINIMIZE => {
@@ -2801,11 +2836,17 @@ fn drain_pending_ipc_cmds() {
                     if let Ok(mut rt) = lock.lock() {
                         if rt.minimized_ids.contains(&hwnd) {
                             rt.minimized_ids.retain(|&x| x != hwnd);
+                            rt.manager.show_desktop = false;
                             rt.manager.add_window(hwnd);
                             rt.manager.focused = Some(hwnd);
                             focus_after = Some(hwnd);
+                            invalidate_apply_cache();
                             need_apply = true;
                         } else if let Some(ws) = rt.manager.find_window_workspace(hwnd) {
+                            if rt.manager.show_desktop {
+                                rt.manager.show_desktop = false;
+                                invalidate_apply_cache();
+                            }
                             rt.manager.switch_workspace(ws);
                             rt.manager.focused = Some(hwnd);
                             focus_after = Some(hwnd);
@@ -3307,6 +3348,15 @@ fn drain_pending_ipc_cmds() {
                 if let Some(lock) = STATE.get() {
                     if let Ok(mut rt) = lock.lock() {
                         rt.manager.show_desktop = !rt.manager.show_desktop;
+                        SHOW_DESKTOP_TOGGLED_MS.store(now_unix_ms(), Ordering::Relaxed);
+                        if !rt.manager.show_desktop {
+                            focus_after = rt.manager.focused.or_else(|| {
+                                rt.manager
+                                    .workspaces
+                                    .get(&rt.manager.active_workspace)
+                                    .and_then(|v| v.last().copied())
+                            });
+                        }
                         need_apply = true;
                     }
                 }

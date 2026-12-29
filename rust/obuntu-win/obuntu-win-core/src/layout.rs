@@ -649,6 +649,9 @@ impl WorkspaceManager {
     }
 
     pub fn active_workspace_windows(&self) -> Vec<u64> {
+        if self.show_desktop {
+            return Vec::new();
+        }
         let mut out = self
             .workspaces
             .get(&self.active_workspace)

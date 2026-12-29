@@ -1446,6 +1446,15 @@ fn hyprland_parity_pin_snap_silent_move_gaps_and_extended_hotkeys() {
     assert!(wm.active_workspace_windows().contains(&20));
     assert!(!wm.hidden_workspace_windows().contains(&20));
     assert!(wm.hidden_workspace_windows().contains(&10));
+    wm.show_desktop = true;
+    assert!(
+        wm.active_workspace_windows().is_empty(),
+        "show_desktop must return zero active windows so execute_layout_plan never uncloaks hidden windows"
+    );
+    assert!(wm.hidden_workspace_windows().contains(&20));
+    assert!(wm.hidden_workspace_windows().contains(&10));
+    wm.show_desktop = false;
+    assert!(wm.active_workspace_windows().contains(&20));
     assert!(wm.switch_previous_workspace());
     assert_eq!(wm.active_workspace, 1);
 
